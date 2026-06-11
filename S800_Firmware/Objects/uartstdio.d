@@ -1,0 +1,15 @@
+.\objects\uartstdio.o: uartstdio.c
+.\objects\uartstdio.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdbool.h
+.\objects\uartstdio.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdint.h
+.\objects\uartstdio.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdarg.h
+.\objects\uartstdio.o: ..\..\tm4c\inc/hw_ints.h
+.\objects\uartstdio.o: ..\..\tm4c\inc/hw_memmap.h
+.\objects\uartstdio.o: ..\..\tm4c\inc/hw_types.h
+.\objects\uartstdio.o: ..\..\tm4c\inc/hw_uart.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/debug.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/interrupt.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/rom.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/rom_map.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/sysctl.h
+.\objects\uartstdio.o: ..\..\tm4c\driverlib/uart.h
+.\objects\uartstdio.o: ..\..\tm4c\utils/uartstdio.h

@@ -1,0 +1,503 @@
+===== Page 1 =====
+
+配套《大作业题目-学生版V1.2》与《大作业-软件安装指南V1.1》。版本：V1.0 日期：2026-06-08
+编程风格：MCU自编代码集中放main.c，底层共用函数放Inc/Driverlib/。
+PC推荐技术栈：Python3.11.9/PyQt5/pyserial（可选C#/Qt C++）。
+
+## 第一部分：MCU端基础功能
+
+## 1. 系统时基 + 软定时器
+
+接口：
+
+volatile uint32_t g_tick_ms;
+volatile uint8_t flag_5ms, flag_10ms, flag_100ms, flag_1s;
+void Systick_Handler(void);
+uint8_t Tick_Timedout(uint32_t start, uint32_t span_ms);
+
+数据流：SysTick(1ms) → g_tick_ms++ → 按取模设置标志位 → 主循环消费清零
+
+验收：
+
+- Systick优先级最低
+- 1秒走时误差 < 0.1s
+- 主循环无Delay_ms()阻塞
+
+常见坑：中断里做"重活"、g_tick_ms未加volatile
+
+## 2. I2C七段数码管显示
+
+接口：
+
+#define DISP_LEN 8
+extern uint8_t disp_buf[DISP_LEN], disp_dp[DISP_LEN], disp_blink_mask, disp_on;
+void Display_Init(void);
+void Display_Refresh(void);
+void Display_SetStr(const char *s, uint8_t dp_bitmap);
+
+段码表：数字0-9、字母A-Z、符号
+
+验收：
+
+- I2C 400K无暗位
+- 8位均匀亮度
+- 静态/闪烁切换无抖动
+
+常见坑：上一位关断不彻底导致鬼影、FORMAT RIGHT时小数点用"下一位"规则
+
+===== Page 2 =====
+
+## 3. 按键扫描
+
+接口：
+
+typedef enum { KEY_NONE = 0, KEY_FUNC, KEY_SHIFT, KEY_ADD, KEY_SAVE, KEY_DISP,
+               KEY_SPEED, KEY_FORMAT, KEY_EXT, KEY_USER1, KEY_USER2 } key_code_t;
+typedef enum { KEY_NONE, KEY_DOWN, KEY_UP, KEY_LONG, KEY_REPEAT } key_event_t;
+void key_Scan(void);
+key_event_t key_GetEvent(key_code_t *out);
+
+状态机：IDLE → PRESSED → LONG_PRESSED（防抖20ms，长按 ≥ 800ms）
+
+验收：
+
+- 1秒内连续按3次以上不丢键
+- FUNC长按 ≥ 800ms触发LONG
+- USER1/USER2同样进入键值队列
+
+常见坑：阻塞delay防抖、未区分DOWN/UP事件
+
+## 4. UART接收中断 + 行整理
+
+接口：
+
+#define LINE_MAX 64
+extern volatile uint8_t rx_line_ready;
+extern char cmd_line[LINE_MAX];
+void UART_Init(uint32_t baud);
+void UART_RxIsrHandler(uint8_t byte);
+
+数据流：UART RX ISR → 环形缓冲 → 遇\r/\n置位 → 主循环整理(去空格/转大写) → 分发
+
+验收：
+
+- 115200,8N1
+- 支持\r、\n、\r\n
+- 粘包/多空格正确整理
+- 行长 > 64丢弃并提示ERROR LINE TOO LONG
+
+常见坑：中断里处理命令、*SET:MSG后内容被误转大写(须保留原文)
+
+===== Page 3 =====
+
+## 5. 开机画面
+
+时序(每段800-1000ms)：
+
+1. 8LED+8数码管全亮 → 全灭，闪烁 ≥ 1次
+2. 显示学号后8位，闪烁1次
+3. 显示姓名拼音，闪烁1次
+4. 显示版本号V1.0持续1s
+5. 进入时钟显示
+
+验收：学号/姓名与提交一致、时长4-8s
+
+## 6. 日期/时间显示
+
+数据结构：
+
+typedef struct { uint16_t y; uint8_t m, d, wday; } date_t;
+typedef struct { uint8_t h, mi, s; } time_t;
+
+显示约定：时间HH.MM.SS、日期YY.MM.DD或YYYY.MM.DD
+
+验收：
+
+□ 闰年02/29 → 03/01正确
+□ 月末进位正确
+□ 23:59:59 → 00:00:00正确
+
+## 7. 左/右流水显示
+
+接口：
+
+typedef enum { FMT_LEFT, FMT_RIGHT } format_t;
+void Scroll_Set(const char *text, uint8_t dp_bitmap);
+void Scroll_Tick(void);
+
+算法：维护scroll_buf[N] (N ≥ 32) + 偏移指针off，边界回绕
+
+小数点跟随规则：
+
+- FMT_LEFT：小数点用本位
+- FMT_RIGHT：小数点用下一位
+
+速度：500ms/步(慢)/250ms/步(快)，SPEED键(K6)切换
+
+验收：
+
+□ 左/右流水正常
+□ 两级速度可见差异
+
+===== Page 4 =====
+
+□ 小数点位置切换时立刻调整
+
+## 8. 闹钟
+
+数据结构：
+
+typedef struct { time_t; uint8_t enabled, ringing; } alarm_t;
+
+行为：
+
+- 每秒比对 g_time == g_alarm.t 且 enabled → 响铃
+- 节奏式响铃(200ms响/200ms停)，持续 ≤ 10秒自动停止
+- FUNC立即停止，响铃期间FUNC优先于编辑切换
+- 无贪睡功能(学生版S3.4明确不要求)
+
+验收：
+
+□ 到点必响
+□ ≤ 10秒自动停
+□ FUNC立即关
+□ LED指示：使能=常亮，响铃=快闪
+
+## 9. 编辑有限状态机
+
+状态机：
+
+IDLE ⇄ EDIT_DATE ⇄ EDIT_TIME ⇄ EDIT_ALARM ⇄ IDLE (FUNC短按循环)
+
+任意EDIT状态：
+- SHIFT：高亮位左移
+- ADD：当前字段+1
+- SAVE/FUNC长按：保存退出
+- 5s无操作：放弃退出
+
+验收：
+
+□ FUNC短按循环切换
+□ SHIFT高亮闪烁
+□ ADD进位/钳制正确
+□ 5s无按键自动退出且不保存
+
+常见坑：退出时高亮掩码未清零、编辑期间用delay阻塞秒走时
+
+===== Page 5 =====
+
+## 10. 串口指令完整集
+
+必须支持的指令：
+
+| 命令 | 子命令 | 参数 |
+| --- | --- | --- |
+| *RST | — | 复位时钟/日期/闹钟，DISP=ON，FORMAT=LEFT |
+| *SET:DATE | YEAR/MONTH/DATE | (单参或组合) |
+| *SET:TIME | HOUR/MINute/SECond | — |
+| *SET:ALARM | HOUR/MINute/SECond/OFF | — |
+| *SET:DISPLAY | ON/OFF | — |
+| *SET:FORMAT | LEFT/RIGHT | — |
+| *SET:MSG | — | ≤32字节滚动消息(保留大小写) |
+| *SET:BEEP | — | 10-5000ms |
+| *SET:LED | — | 2位HEX |
+| *SET:KEY | — | NAME(10项，执行后不上报EVT:KEY) |
+| *SET:MODE | DAY/NIGHT | — |
+| *GET:DATE/TIME/ALARM/DISP/FORMAT | — | 查询 |
+| *PING | — | 心跳，应答*PONG <uptime_s> |
+
+兼容性硬指标：
+
+- 大小写不敏感
+- 空格容错(1+个空格)
+- 缩写：输完大写字母即合法(如*SET:TIME HOUR MIN SEC)
+- 多参数≥3种组合
+- 错误回应 ERROR SYNTAX/PARAM/RANGE
+
+FORMAT RIGHT影响：
+
+- 所有*GET应答字符串逆序
+- 数码管同步逆序，小数点按§7规则跟随
+
+## 11. 8位LED辅助指示
+
+基础必做(4类指示)：
+
+===== Page 6 =====
+
+| LED | 含义 | 频率 |
+| --- | --- | --- |
+| LED0 | 系统心跳 | 1Hz |
+| LED1 | 闹钟使能/响铃 | 常亮/快闪 |
+| LED2 | 编辑模式 | 常亮 |
+| LED3 | UART收发 | 亮100ms |
+
+扩展选做(天气/NTP，做扩展功能时再启用)：
+
+| LED | 含义 | 频率 |
+| --- | --- | --- |
+| LED4 | 天气晴 | 常亮/灭 |
+| LED5 | 天气雨雪 | 1Hz呼吸 |
+| LED6 | 高温≥30℃ | 常亮 |
+| LED7 | NTP同步 | 常亮/1Hz/灭 |
+
+验收：LED0 1Hz心跳可见、与按键/显示互不冲突
+
+前4位为必做，后4位仅在做E2(天气)/E1(NTP)时启用，不得以扩展功能替代基础4类指示(学生版S6.1红线)。
+
+## MCU端推荐实现顺序
+
+1. SysTick → LED(心跳验证)
+2. 数码管驱动(静态→动态)
+3. 按键扫描(UART打印验证)
+4. UART接收(回显验证)
+5. 时钟/流水/闹钟
+6. 编辑FSM
+7. 开机画面(复用前述模块)
+8. 串口指令解析(最难，与5/6并行)
+
+## 第二部分：MCU端协同扩展
+
+## 12. 滚动消息 *SET:MSG <text>
+
+协议：PC → MCU，文本≤32字节，保留原大小写，应答OK
+
+行为：
+
+- ≤8位：静态显示2-3秒后自动返回时钟
+- >8位：自动进入流水模式(无需启停键)
+
+===== Page 7 =====
+
+- 流水完整一遍后自动返回时钟
+- 流水期间按任意键(除编辑键)立即中断
+
+验收：大小写保留、LEFT/RIGHT均正确、流水期间秒不丢
+
+## 13. 远程蜂鸣 *SET:BEEP <ms>
+
+协议：10-5000ms，越界 ERROR RANGE
+
+验收：100/500/2000ms三档准确(±20ms)、与闹钟不冲突
+
+## 14. 远程LED直控 *SET:LED <hex>
+
+行为：覆盖默认LED含义，收到00或*RST退出接管
+
+验收：任意组合可点亮、接管时心跳停止、复位后恢复
+
+## 15. 天气接收 *SET:WEA <T> <COND>
+
+协议：温度 -40~+50，天气码 SUN/CLD/OVC/RAI/SNO/FOG
+
+LED编码：
+- LED4：SUN常亮
+- LED5：RAI/SNO 1Hz呼吸
+- LED6：≥30℃常亮
+
+闹钟-天气联动：雨雪时多响3声、高温时8LED慢闪
+
+## 16. 主动事件上报 *EVT:系列
+
+报文清单：
+
+- *EVT:KEY <NAME>              物理按键(*SET:KEY不上报，避免环回)
+- *EVT:ALARM / *EVT:ALARM_OFF  闹钟开始/停止
+- *EVT:EDIT <TYPE> <VALUE>     编辑保存
+- *EVT:DISP <8字符> <dpHex>    显示变化或1s心跳
+- *EVT:LED <hex>               LED变化或1s心跳
+- *EVT:MODE <STATE>            模式切换
+
+*EVT:DISP编码：
+
+===== Page 8 =====
+
+8字符定长，_填空，不含小数点空格 + 2位HEX表示小数点位图
+每秒发送一次(即使无变化)，1Hz全量心跳
+
+验收：PC镜像延迟 < 200ms、1s心跳持续到达
+
+## 17. NTP同步状态指示
+
+状态机：UNSYNCED(LED7灭) → SYNCED(常亮) → DRIFT(>24h，1Hz慢闪)
+
+长按USER1查询：显示 n.SY.xx 3秒(n=小时数，SY=标识，xx=状态)
+
+## 18. USER2短显天气
+
+行为：USER2短按 → 显示<温度>°C<天气> 5秒 → 自动返回
+边界：无天气数据时显示 --°C -- → 数据过期闪烁
+
+## 19. PING/PONG心跳
+
+协议：PC → *PING，MCU → *PONG <uptime_s>
+
+验收：应答时延 < 50ms、uptime准确
+
+## MCU协同端常见坑
+
+- SET:MSG被大写整理破坏 → 整理前识别前缀保留原文
+- EVT:DISP上报频率过高 → 加变化检测+速率限制
+- 倒计时阻塞秒走时 → 基于SysTick，不能delay
+- LED接管与天气/NTP冲突 → 接管时统一覆盖，退出后恢复
+
+## 第三部分：PC上位机要求
+
+## 20. 项目骨架(推荐结构)
+
+pc_host/
+  ui/main_window.ui          Qt Designer设计
+  ui_main_window.py          pyuic5自动生成
+  main.py                    程序入口
+  serial_worker.py           后台串口线程
+  protocol.py                协议解析(可单元测试)
+  twin_panel.py              数字孪生镜像面板
+  ntp_helper.py              NTP对时
+  weather_helper.py          天气获取
+  requirements.txt           依赖清单
+
+===== Page 9 =====
+
+## 21. 串口管理
+
+功能：
+
+- 自动扫描COM，默认选中USB串口
+- 波特率115200，连接/断开按钮
+- 状态指示灯(绿●在线/灰○离线)
+- 1Hz发*PING，3s未收*PONG标离线
+- 状态栏四项：连接状态、FORMAT、MODE、ALARM使能
+
+接口：
+
+class SerialWorker(QThread):
+    line_received = pyqtSignal(str)
+    connection_changed = pyqtSignal(bool)
+    latency_updated = pyqtSignal(int)
+
+验收：拔插USB可刷新、断连立即变灰、跨线程不卡UI
+常见坑：pyserial无超时 → 用timeout=0.1+ringbuffer
+
+## 22. 控制面板
+
+必须控件：时间/日期/闹钟设置与获取、显示ON/OFF、方向LEFT/RIGHT、消息发送、蜂鸣、复位
+多参数演示：日期按钮旁配下拉框(YEAR MONTH DATE / YEAR DATE / MONTH DATE 等≥3种)
+验收：12条指令有UI入口、参数组合≥3种、大小写/缩写演示按钮
+
+## 23. 数字孪生镜像面板(必做核心)
+
+视觉要求：
+
+[图片区域]
+
+7SEG自绘：QWidget子类，paintEvent画7段+dp，亮#FF3030，灭#220000
+
+同步逻辑：
+
+===== Page 10 =====
+
+| 用户 | MCU上报 | PC处理 |
+| --- | --- | --- |
+| 点击虚拟按钮 | — | 下发*SET:KEY |
+| — | *EVT:DISP | 8个7SEG更新+小数点解码 |
+| — | *EVT:LED | 8 LED亮灭 |
+| — | *EVT:KEY | 按钮高亮200ms |
+| — | *EVT:MODE DAY/NIGHT | NIGHT下仅显示时分4位 |
+
+USER1/USER2：独立可点击控件，与I2C 8键视觉区分
+
+验收：
+
+- 镜像与实物一致(同框验证)
+- 点击FUNC → MCU进入编辑
+- MCU按USER2 → PC高亮200ms
+- NIGHT模式仅显示时分4位
+
+## 24. 收发日志
+
+要求：QPlainTextEdit，最多1000行，格式[hh:mm:ss.fff] ←/→ 命令
+
+颜色编码：发送蓝、应答绿、事件紫、错误红
+
+验收：方向/颜色/时间戳准确、滚动不卡顿
+
+## 25. NTP对时
+
+流程：点击按钮 → 请求ntp.aliyun.com → 获取时间 → 下发*SET:DATE/TIME + *NTP SYNC
+
+USER1自动触发(学生版§4.2 E1明确要求)：
+
+PC须监听*EVT:KEY USER1，收到后自动触发对时
+物理按USER1 → MCU上报 → PC自动拉NTP
+
+验收：对时后MCU与PC相差<1s、断网弹窗、USER1自动触发
+
+## 26. 天气获取
+
+API：wttr.in(免费无Key)
+
+调度：启动拉一次、30分钟刷新、手动更新按钮
+
+USER2短显天气(学生版§3.7 + §4.2 E2明确要求)：
+
+按USER2 → 数码管显示<温度>°C<天气> 5秒 → 自动返回时钟
+- 无天气数据时显示 --°C --
+验收：启动5s内显示、30分钟自动刷新、MCU收到后LED更新、USER2短显正常
+
+===== Page 11 =====
+
+## 27. 自动昼夜模式
+
+逻辑：astral计算当地日出日落 → 跨过sunrise发*SET:MODE DAY，sunset发*SET:MODE NIGHT
+
+NIGHT行为(学生版§4.2 E3明确要求)：
+
+- 数码管仅显示时分4位
+- LED仅保留心跳(LED0)
+- 蜂鸣抑制(闹钟不响)
+
+UI：复选框(默认开)、显示当前模式+日出/日落时刻
+
+## 28. 数据可视化看板(加分)
+
+数据源：持久化事件到events.csv(ALARM/SYNC/EDIT/KEY)
+
+图表：闹钟触发分布、NTP delta、按键热度图
+
+验收：至少3种图表、CSV可用Excel打开、数据少时不崩溃
+
+## 29. 错误提示与异常处理
+
+| 场景 | 处理 |
+| --- | --- |
+| 串口被占用 | 打开失败→弹窗+禁用控件 |
+| MCU应答ERROR | 日志红色+状态栏 |
+| 心跳超时 | 状态灯变灰+重试 |
+| 网络超时 | 弹窗+日志 |
+
+验收：任何异常不崩溃GUI、关键错误用户可见
+
+## PC端提交要求
+
+源代码完整(含.ui文件)
+
+requirements.txt:
+
+PyQt5==5.15.9
+pyserial>=3.5
+ntplib>=0.4.0
+requests>=2.28
+astral>=3.2
+matplotlib>=3.5
+
+README.md(启动命令+截图)
+
+演示视频要点：
+
+===== Page 12 =====
+
+- 双窗口并排：PC镜像 + MCU实物
+- 三种双向动作：PC→MCU、MCU→PC、闹钟→PC弹窗
+
+文档版本：V1.0 日期：2026-06-08
+本协议解析以03_协议规范.md为准。

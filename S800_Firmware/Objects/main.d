@@ -1,0 +1,17 @@
+.\objects\main.o: main.c
+.\objects\main.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdint.h
+.\objects\main.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdbool.h
+.\objects\main.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\string.h
+.\objects\main.o: D:\arm_compile\ARM\ARMCC\Bin\..\include\stdio.h
+.\objects\main.o: ..\..\tm4c\inc/hw_memmap.h
+.\objects\main.o: ..\..\tm4c\inc/hw_types.h
+.\objects\main.o: ..\..\tm4c\inc/hw_ints.h
+.\objects\main.o: ..\..\tm4c\inc/hw_nvic.h
+.\objects\main.o: ..\..\tm4c\driverlib/gpio.h
+.\objects\main.o: ..\..\tm4c\driverlib/pin_map.h
+.\objects\main.o: ..\..\tm4c\driverlib/sysctl.h
+.\objects\main.o: ..\..\tm4c\driverlib/systick.h
+.\objects\main.o: ..\..\tm4c\driverlib/interrupt.h
+.\objects\main.o: ..\..\tm4c\driverlib/uart.h
+.\objects\main.o: ..\..\tm4c\driverlib/i2c.h
+.\objects\main.o: ..\..\tm4c\driverlib/pwm.h

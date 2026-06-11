@@ -1,0 +1,4 @@
+PyQt5>=5.15
+pyserial>=3.5
+ntplib>=0.4
+matplotlib>=3.5
