@@ -81,3 +81,6 @@ class MirrorPanel(QWidget):
     def set_night(self, night):
         self.seven_seg.set_night(night)
         self.led_array.set_night(night)
+
+    def highlight_button(self, name):
+        self.button_panel.highlight_button(name)

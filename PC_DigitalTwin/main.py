@@ -7,11 +7,14 @@ Entry point: run this file to launch the PC application.
 """
 
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 
 import serial
 import serial.tools.list_ports
 import ntplib
+import requests
+from astral import LocationInfo
+from astral.sun import sun
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QToolBar,
@@ -21,8 +24,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QColor
 
-from core.constants import (APP_TITLE, APP_VERSION, BAUD_RATE,
-                            BEIJING_SUN_TIMES, KEY_LABELS)
+from core.constants import APP_TITLE, APP_VERSION, BAUD_RATE, KEY_LABELS
 from core.protocol import ProtocolParser
 from core.serial_worker import SerialWorker
 from core.voice_engine import VoiceEngine
@@ -64,6 +66,13 @@ class MainWindow(QMainWindow):
         self._auto_dn_timer = QTimer()
         self._auto_dn_timer.timeout.connect(self._auto_dn_check)
         self._auto_dn_timer.start(60000)
+
+        # NTP dedup: prevent concurrent syncs
+        self._ntp_in_progress = False
+
+        # Weather fetch dedup
+        self._wx_in_progress = False
+        self._last_user2_evt = 0
 
         # Voice engine (§4.3)
         self._last_announced_hour = -1
@@ -262,9 +271,18 @@ class MainWindow(QMainWindow):
         for cmd in ["*PING", "*GET:DISPLAY", "*GET:FORMAT"]:
             self._serial_worker.enqueue(cmd + "\r\n")
             self._log_widget.append_send(cmd + "\r\n")
+        # Auto-fetch weather on connect so USER2 has data ready
+        QTimer.singleShot(600, self._weather_fetch)
 
     def _on_virtual_key(self, name):
         self._send_command(f"*SET:KEY {name}\r\n")
+        if name == "USER1":
+            server = self._control_panel._ntp_combo.currentText()
+            self._log_widget.append_info(f"Virtual USER1 — triggering NTP sync from {server}")
+            self._ntp_sync(server)
+        elif name == "USER2":
+            self._log_widget.append_info("Virtual USER2 — fetching weather + display")
+            self._weather_fetch()
 
     # =========================================================================
     # Serial Line Dispatch
@@ -326,11 +344,21 @@ class MainWindow(QMainWindow):
                     )
             elif cat == 'KEY':
                 if data == 'USER1':
+                    self._mirror_panel.highlight_button('USER1')
                     server = self._control_panel._ntp_combo.currentText()
                     self._log_widget.append_info(f"USER1 pressed — triggering NTP sync from {server}")
                     self._ntp_sync(server)
                 elif data == 'USER2':
-                    self._log_widget.append_info("USER2 pressed — weather display")
+                    import time
+                    now_ms = time.time() * 1000
+                    if now_ms - self._last_user2_evt < 800:
+                        return  # debounce: ignore repeated USER2 events
+                    self._last_user2_evt = now_ms
+                    self._mirror_panel.highlight_button('USER2')
+                    self._log_widget.append_info("USER2 pressed — fetching weather + display")
+                    self._weather_fetch()
+                else:
+                    self._mirror_panel.highlight_button(data)
 
         elif parsed['type'] == 'response':
             cat = parsed['category']
@@ -358,14 +386,34 @@ class MainWindow(QMainWindow):
     # NTP Time Sync (E1)
     # =========================================================================
 
+    def _send_ntp_cmds(self, cmds):
+        """Send time-set commands staggered by 80ms to avoid MCU buffer overflow."""
+        def send_next(idx):
+            if idx < len(cmds):
+                self._serial_worker.enqueue(cmds[idx])
+                self._log_widget.append_send(cmds[idx])
+                if idx + 1 < len(cmds):
+                    QTimer.singleShot(80, lambda: send_next(idx + 1))
+        send_next(0)
+
     def _ntp_sync(self, server="ntp.aliyun.com"):
         if not self._serial_worker.is_connected():
             QMessageBox.warning(self, "Not Connected", "Connect to board first.")
             return
+        if self._ntp_in_progress:
+            self._log_widget.append_info("NTP sync already in progress — skipped")
+            return
+        self._ntp_in_progress = True
         self._status_ntp.setText("NTP: syncing...")
         self._status_ntp.setStyleSheet(
             "color: #FFAA33; padding: 0 8px; border-left: 1px solid #444;"
         )
+
+        # 2-second fallback: if NTP doesn't respond, use PC local time
+        self._ntp_fallback_timer = QTimer()
+        self._ntp_fallback_timer.setSingleShot(True)
+        self._ntp_fallback_timer.timeout.connect(self._ntp_fallback_local)
+        self._ntp_fallback_timer.start(2000)
 
         fallbacks = ["ntp.aliyun.com", "cn.pool.ntp.org",
                      "pool.ntp.org", "time.windows.com"]
@@ -394,22 +442,26 @@ class MainWindow(QMainWindow):
                 self.result_ready.emit((False, self._servers[0], None, last_err))
 
         def on_done(result):
+            if not self._ntp_in_progress:
+                return  # Fallback already used
+            self._ntp_fallback_timer.stop()
             success, srv, dt, err = result
             if success:
                 cmds = [
                     f"*SET:DATE YEAR MONTH DATE {dt.year} {dt.month:02d} {dt.day:02d}\r\n",
                     f"*SET:TIME HOUR MIN SEC {dt.hour:02d} {dt.minute:02d} {dt.second:02d}\r\n",
+                    "*NTP SYNC\r\n",
                 ]
-                for cmd in cmds:
-                    self._serial_worker.enqueue(cmd)
-                    self._log_widget.append_send(cmd)
+                self._send_ntp_cmds(cmds)
                 self._stats_logger.log("timesync", "ntp", srv)
                 self._log_widget.append_info(
                     f"NTP synced from {srv}: {dt.strftime('%Y-%m-%d %H:%M:%S')} BJT")
+                self._ntp_in_progress = False
                 self._status_ntp.setText(f"NTP: {dt.strftime('%H:%M:%S')}")
                 self._status_ntp.setStyleSheet(
                     "color: #66FF66; padding: 0 8px; border-left: 1px solid #444;")
             else:
+                self._ntp_in_progress = False
                 self._stats_logger.log("error", "ntp_fail", err)
                 self._log_widget.append_info(f"NTP sync failed: {err}")
                 self._status_ntp.setText("NTP: failed")
@@ -420,6 +472,25 @@ class MainWindow(QMainWindow):
         self._ntp_thread.result_ready.connect(on_done)
         self._ntp_thread.finished.connect(self._ntp_thread.deleteLater)
         self._ntp_thread.start()
+
+    def _ntp_fallback_local(self):
+        """Fallback: use PC local time when NTP doesn't respond within 2 seconds."""
+        if not self._ntp_in_progress:
+            return
+        self._ntp_in_progress = False
+        now = datetime.now()
+        cmds = [
+            f"*SET:DATE YEAR MONTH DATE {now.year} {now.month:02d} {now.day:02d}\r\n",
+            f"*SET:TIME HOUR MIN SEC {now.hour:02d} {now.minute:02d} {now.second:02d}\r\n",
+            "*NTP SYNC\r\n",
+        ]
+        self._send_ntp_cmds(cmds)
+        self._stats_logger.log("timesync", "local_fallback")
+        self._log_widget.append_info(
+            f"NTP timeout (2s) — using PC local time: {now.strftime('%Y-%m-%d %H:%M:%S')}")
+        self._status_ntp.setText(f"LOCAL: {now.strftime('%H:%M:%S')}")
+        self._status_ntp.setStyleSheet(
+            "color: #FFAA33; padding: 0 8px; border-left: 1px solid #444;")
 
     # =========================================================================
     # Auto Day/Night (E3)
@@ -437,7 +508,15 @@ class MainWindow(QMainWindow):
         if not self._auto_dn_enabled or not self._serial_worker.is_connected():
             return
         now = datetime.now()
-        sr_h, sr_m, ss_h, ss_m = BEIJING_SUN_TIMES.get(now.month, (6, 0, 18, 0))
+        try:
+            city = LocationInfo("Beijing", "China", "Asia/Shanghai", 39.9042, 116.4074)
+            s = sun(city.observer, date=date.today())
+            sr = s["sunrise"].astimezone(city.tzinfo)
+            ss = s["sunset"].astimezone(city.tzinfo)
+            sr_h, sr_m = sr.hour, sr.minute
+            ss_h, ss_m = ss.hour, ss.minute
+        except Exception:
+            sr_h, sr_m, ss_h, ss_m = 6, 0, 18, 0
         sunrise_mins = sr_h * 60 + sr_m
         sunset_mins = ss_h * 60 + ss_m
         now_mins = now.hour * 60 + now.minute
@@ -471,10 +550,11 @@ class MainWindow(QMainWindow):
         if not self._serial_worker.is_connected():
             QMessageBox.warning(self, "Not Connected", "Connect to board first.")
             return
+        if self._wx_in_progress:
+            self._log_widget.append_info("Weather fetch already in progress — skipped")
+            return
+        self._wx_in_progress = True
         self._log_widget.append_info("Fetching weather from wttr.in...")
-
-        import urllib.request
-        import urllib.error
 
         class WeatherThread(QThread):
             result_ready = pyqtSignal(object)
@@ -482,39 +562,44 @@ class MainWindow(QMainWindow):
             def run(self):
                 try:
                     url = "https://wttr.in/Beijing?format=%C+%t"
-                    req = urllib.request.Request(url, headers={"User-Agent": "S800-Clock/1.0"})
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        raw = resp.read().decode("utf-8").strip().strip('"')
+                    resp = requests.get(url, headers={"User-Agent": "S800-Clock/1.0"}, timeout=5)
+                    raw = resp.text.strip().strip('"')
                     parts = raw.split()
-                    cond = parts[0].upper() if parts else "SUNNY"
-                    temp_str = parts[-1].replace("°C", "").replace("+", "").replace("-", "-") if len(parts) > 1 else "20"
+                    cond = parts[0].upper() if parts else "SUN"
+                    temp_str = parts[-1].replace("°C", "").replace("+", "") if len(parts) > 1 else "20"
                     temp = int(temp_str) if temp_str.lstrip("-").isdigit() else 20
+                    # Map wttr.in codes to protocol codes: SUN/CLD/OVC/RAI/SNO/FOG
                     c = cond
-                    if "SUN" in c or "CLEAR" in c or "FAIR" in c:
-                        wtype = "SUNNY"
-                    elif "CLOUD" in c or "OVERCAST" in c or "GLOOM" in c:
-                        wtype = "CLOUD"
+                    if "CLEAR" in c or "FAIR" in c:
+                        wtype = "SUN"
+                    elif "SUN" in c:
+                        wtype = "SUN"
+                    elif "OVERCAST" in c or "GLOOM" in c:
+                        wtype = "OVC"
+                    elif "CLOUD" in c:
+                        wtype = "CLD"
                     elif "RAIN" in c or "DRIZZLE" in c or "SHOWER" in c or "THUNDER" in c:
-                        wtype = "RAINY"
+                        wtype = "RAI"
                     elif "SNOW" in c or "ICE" in c or "HAIL" in c or "BLIZZARD" in c:
-                        wtype = "SNOW"
-                    elif "WIND" in c or "BREEZE" in c or "GUST" in c:
-                        wtype = "WINDY"
+                        wtype = "SNO"
+                    elif "FOG" in c or "MIST" in c or "HAZE" in c:
+                        wtype = "FOG"
                     else:
-                        wtype = "SUNNY"
+                        wtype = "SUN"
                     self.result_ready.emit((True, wtype, temp, raw, None))
                 except Exception as e:
-                    self.result_ready.emit((False, "SUNNY", 20, "", str(e)))
+                    self.result_ready.emit((False, "SUN", 20, "", str(e)))
 
         def on_done_wx(result):
+            self._wx_in_progress = False
             success, wtype, temp, raw, err = result
             if success:
                 self._stats_logger.log("weather", "fetch", f"{wtype} {temp}C")
-                cmd = f"*SET:WEATHER {wtype} {temp}\r\n"
+                cmd = f"*SET:WEA {temp} {wtype}\r\n"
                 self._serial_worker.enqueue(cmd)
                 self._log_widget.append_send(cmd)
                 self._log_widget.append_info(
-                    f"Weather: {raw} → {wtype} {temp}°C (LED5=rcvd, LED6=rain/snow, LED7=hot)")
+                    f"Weather: {raw} → {wtype} {temp}°C → *SET:WEA {temp} {wtype}")
             else:
                 self._log_widget.append_info(f"Weather fetch failed: {err}")
 

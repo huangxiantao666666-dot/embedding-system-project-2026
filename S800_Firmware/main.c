@@ -24,29 +24,44 @@
 #include "driverlib/pwm.h"
 
 //=============================================================================
-// Hardware Defines (matches FinalProject)
+// Hardware Defines — S800 Board Peripheral Map
 //=============================================================================
+// ── I2C Bus 0 devices ──────────────────────────────────────
+// Both hung off I2C0 (PB2=SCL, PB3=SDA), run at 400 kHz.
+//
+// TCA6424 (0x22): 24-bit I/O expander — drives 7-seg display + reads keys
+//   Port0 (input):  K1-K8 (8 push buttons, active-low, bit0=K1)
+//   Port1 (output): 7-segment cathodes (a-g + dp, active-low via Seg7Font[])
+//   Port2 (output): digit common-anode strobes (bit i = digit i, active-high)
+//
+// PCA9557 (0x18): 8-bit I/O expander — drives LED bar
+//   All 8 pins configured as outputs, active-low (0=LED on, 1=LED off)
+//   LED0-LED7 assignments: heartbeat / alarm / edit / UART / weather / NTP
+// ───────────────────────────────────────────────────────────
 #define TCA6424_ADDR        0x22
 #define PCA9557_ADDR        0x18
 
-// PCA9557 registers (LEDs)
-#define PCA9557_INPUT       0x00
-#define PCA9557_OUTPUT      0x01
-#define PCA9557_POLINVERT   0x02
-#define PCA9557_CONFIG      0x03
+// PCA9557 register map (LEDs, 8-bit I/O expander)
+#define PCA9557_INPUT       0x00  // read port state
+#define PCA9557_OUTPUT      0x01  // write output latch
+#define PCA9557_POLINVERT   0x02  // polarity inversion (0=normal)
+#define PCA9557_CONFIG      0x03  // 1=input, 0=output
 
-// TCA6424 registers
-#define TCA6424_INPUT0      0x00
-#define TCA6424_INPUT1      0x01
-#define TCA6424_INPUT2      0x02
-#define TCA6424_OUTPUT0     0x04
-#define TCA6424_OUTPUT1     0x05
-#define TCA6424_OUTPUT2     0x06
-#define TCA6424_CONFIG0     0x0C
-#define TCA6424_CONFIG1     0x0D
-#define TCA6424_CONFIG2     0x0E
+// TCA6424 register map (keys + 7-seg, 24-bit I/O expander)
+// Each port has three registers (input / output / config), offset by 0x04
+#define TCA6424_INPUT0      0x00  // Port0 input:  K1-K8 key states
+#define TCA6424_INPUT1      0x01  // Port1 input:  (unused, output-only)
+#define TCA6424_INPUT2      0x02  // Port2 input:  (unused, output-only)
+#define TCA6424_OUTPUT0     0x04  // Port0 output:  (unused, input-only)
+#define TCA6424_OUTPUT1     0x05  // Port1 output:  7-seg segment pattern
+#define TCA6424_OUTPUT2     0x06  // Port2 output:  digit strobe (one-hot)
+#define TCA6424_CONFIG0     0x0C  // Port0 config:  1=input (keys)
+#define TCA6424_CONFIG1     0x0D  // Port1 config:  0=output (segments)
+#define TCA6424_CONFIG2     0x0E  // Port2 config:  0=output (digits)
 
-// Buzzer PWM
+// ── Buzzer (PK5, PWM0 Module 3 Generator, Output 7) ───────
+// 20 MHz PWM clock ÷ (20e6/523 - 1) = ~523 Hz square wave (C5 note)
+// 50% duty cycle. PWM output is gated by PWMOutputState().
 #define BUZZER_PWM_BASE     PWM0_BASE
 #define BUZZER_PWM_GEN      PWM_GEN_3
 #define BUZZER_PWM_OUT      PWM_OUT_7
@@ -54,15 +69,23 @@
 #define BUZZER_GPIO_PORT    GPIO_PORTK_BASE
 #define BUZZER_GPIO_PIN     GPIO_PIN_5
 
-// GPIO buttons
+// ── USER1/USER2 (PJ0, PJ1) ────────────────────────────────
+// TM4C1294 Port J: PJ0=NMI, PJ1=locked after reset.
+// Must write GPIO_LOCK_KEY to GPIO_O_LOCK, then clear commit bits
+// in GPIO_O_CR before pin config takes effect.
+// Both use internal pull-up (STD_WPU) → idle=high, press=low.
 #define USER1_PORT          GPIO_PORTJ_BASE
 #define USER1_PIN           GPIO_PIN_0
 #define USER2_PORT          GPIO_PORTJ_BASE
 #define USER2_PIN           GPIO_PIN_1
 
-// Serial buffer
+// ── UART0 (PA0=RX, PA1=TX) ────────────────────────────────
+// 115200 8N1, no flow control. Interrupt-driven RX (UART_INT_RX + UART_INT_RT).
+// TX is blocking (UARTCharPut in main loop).
+// Single-line buffer g_rx_buf[128], flagged by g_rx_ready.
 #define SERIAL_BUF_MAX      128
 
+// I2C settling delay (busy-wait loop count after bus-direction switch)
 #define DELAY_I2C           100
 
 //=============================================================================
@@ -112,59 +135,176 @@ typedef struct {
 } DateTime;
 
 //=============================================================================
-// Global State
+// Global State — every variable used in the system, organized by subsystem
 //=============================================================================
+
+// ── System Clock ──────────────────────────────────────────
+// Return value of SysCtlClockFreqSet(). 20 MHz — all peripheral clock
+// divisors (I2C, UART, SysTick, PWM) are computed from this value.
 static uint32_t     g_sysClock;
+
+// ── Time Base ─────────────────────────────────────────────
+// 1 ms free-running counter driven by SysTick ISR.  All periodic events
+// (1 s time tick, 250 ms blink, 500/250 ms scroll, 50 ms debounce) are
+// derived from g_tick_ms delta comparisons — no extra hardware timers.
 volatile uint32_t   g_tick_ms = 0;
 
-static DateTime     g_now;              // Current clock time
-static DateTime     g_alarm;            // Alarm time
-static DateTime     g_edit;             // Edit backup
+// ── Date / Time State ─────────────────────────────────────
+// g_now:    current wall-clock time.  TimeTick() advances it every second.
+//           *SET:DATE, *SET:TIME, and *RST overwrite it.
+// g_alarm:  alarm setpoint.  Written by *SET:ALARM.  Compared field-by-field
+//           against g_now; a full match sets g_alarm_ringing = true.
+// g_edit:   edit scratchpad.  EditEnter() snapshots g_now or g_alarm into it.
+//           EditSave() validates then copies it back to g_now / g_alarm.
+static DateTime     g_now;
+static DateTime     g_alarm;
+static DateTime     g_edit;
+
+// g_alarm_enable:  true = alarm armed.  *SET:ALARM auto-sets this.
+//                  Only cleared manually (not by ringing timeout).
+// g_alarm_ringing: true = alarm is sounding (buzzer on, LED1 flashing).
+//                  FUNC key → false + BuzzerOff() + *EVT:ALARM_OFF.
+//                  Auto-stops after 10 s via elapsed check in main loop.
+// g_alarm_start:   g_tick_ms snapshot taken when ringing began.
+//                  Used to compute the 10 s auto-stop timeout.
 static bool         g_alarm_enable = true;
 static bool         g_alarm_ringing = false;
 static uint32_t     g_alarm_start = 0;
+
+// g_beep_active: true while a *SET:BEEP timed beep is in progress.
+//                Distinct from alarm ringing.  g_beep_end controls timeout.
 static bool         g_beep_active = false;
 
+// ── Edit State Machine (§3.5) ─────────────────────────────
+// g_state:      current system state → determines BuildDisplay() branch
+//               and FUNC/SHIFT/ADD/SAVE key behaviour.
+// g_disp_mode:  display page in NORMAL state (TIME / DATE / ALARM / YEAR).
+//               DISP key cycles through the four pages.
+// g_edit_field: currently selected field in EDIT state (HOUR / MINUTE / SECOND).
+//               SHIFT key rotates it; blink highlights the active field.
+// g_edit_idle:  g_tick_ms of the last edit action.
+//               If idle > 10 s → auto-exit to NORMAL state.
 static SysState     g_state = STATE_NORMAL;
 static DisplayMode  g_disp_mode = MODE_TIME;
 static EditField    g_edit_field = FIELD_HOUR;
 static uint32_t     g_edit_idle = 0;
 
-static bool         g_reverse = false;  // FORMAT RIGHT
-static bool         g_blank = false;    // DISPLAY OFF
-static uint8_t      g_scroll_speed = 0; // 0=slow, 1=fast
+// ── Display Settings ──────────────────────────────────────
+// g_reverse:      true = FORMAT RIGHT (digit-reversed), false = FORMAT LEFT.
+//                 Toggled by *SET:FORMAT / FORMAT key.
+//                 LoadTime() / LoadDate() honour this when laying out digits.
+// g_blank:        true = display blanked.  *SET:DISP OFF → true, ON → false.
+//                 BuildDisplay() fills g_disp_buf with blanks when this is set.
+// g_scroll_speed: 0 = slow (500 ms/frame), 1 = fast (250 ms/frame).
+//                 Toggled by SPEED key.
+static bool         g_reverse = false;
+static bool         g_blank = false;
+static uint8_t      g_scroll_speed = 0;
 
-// Display buffer (8 font indices, matches FinalProject Buffer[8])
+// ── Display Buffer ────────────────────────────────────────
+// g_disp_buf[8]: 8-digit Seg7Font index buffer (0-46).
+//                BuildDisplay() fills it; Show() scans it out via I2C.
+// g_blink_on:    edit-mode blink flag, toggled every 250 ms.
+//                When true, BuildDisplay() blanks the active edit field
+//                to create the blink effect.
+// g_disp_dirty:  true = display content changed, BuildDisplay() needed.
+//                Set by any event that alters displayed content (time tick,
+//                mode switch, edit action).  Cleared by BuildDisplay().
+//                Avoids redundant buffer rebuilds.
 static uint8_t      g_disp_buf[8];
-static bool         g_blink_on = false;   // Blink state for edit mode
-static bool         g_disp_dirty = true; // Rebuild display buffer only when needed
+static bool         g_blink_on = false;
+static bool         g_disp_dirty = true;
 
-// Scroll message (§3.3)
+// ── Scroll Message (§3.3) ─────────────────────────────────
+// g_scroll_msg[]:      message text, written by *SET:MSG.
+// g_scroll_len:        strlen snapshot of g_scroll_msg.
+// g_scroll_pos:        current scroll offset (0 .. len-1).
+// g_scroll_next:       g_tick_ms at which the next scroll step occurs.
+// g_scroll_active:     true = message is being displayed (static or scrolling).
+//                      BuildDisplay() prioritises this over normal clock pages.
+//                      ≤8 chars → static; >8 chars → marquee scroll.
+// g_scroll_wrap_count: full-cycle counter; auto-exits after ≥1 wrap (FAQ Q7).
+// g_scroll_auto_clear: g_tick_ms when message auto-clears:
+//                      ≤8 chars → after 2.5 s static; >8 chars → after 1 wrap.
 static char     g_scroll_msg[64];
 static uint8_t  g_scroll_len = 0;
 static uint8_t  g_scroll_pos = 0;
 static uint32_t g_scroll_next = 0;
 static bool     g_scroll_active = false;
+static uint8_t  g_scroll_wrap_count = 0;
+static uint32_t g_scroll_auto_clear = 0;
 
-// Weather state (§E2 extension)
-static const char* g_weather_msgs[] = {"SUNNY", "CLOUD", "RAINY", "SNOW", "WINDY"};
-static uint8_t g_weather_type = 0;   // 0=SUNNY..4=WINDY
-static int8_t  g_weather_temp = 20;  // Celsius
+// ── Weather State (§E2) ───────────────────────────────────
+// g_weather_msgs[]: weather-code → display label (SUN/CLD/OVC/RAI/SNO/FOG).
+// g_weather_type:   current weather 0-5, set by *SET:WEATHER.
+// g_weather_temp:    current temperature in °C, set by *SET:WEATHER.
+// g_wx_received:     true once any *SET:WEATHER command has been received.
+//                    Gates LED4/LED5/LED6 weather indicators.
+static const char* g_weather_msgs[] = {"SUN", "CLD", "OVC", "RAI", "SNO", "FOG"};
+static uint8_t g_weather_type = 0;
+static int8_t  g_weather_temp = 20;
 static bool    g_wx_received = false;
 
-// Mode (DAY/NIGHT)
+// ── *SET:BEEP State ───────────────────────────────────────
+// g_beep_end: g_tick_ms when the timed beep should stop.
+//             *SET:BEEP <ms> → BuzzerOn() + g_beep_end = g_tick_ms + ms.
+//             Main loop: when g_tick_ms reaches g_beep_end → BuzzerOff().
+static uint32_t g_beep_end = 0;
+
+// ── *SET:LED Override (takeover mode) ─────────────────────
+// g_led_override:     true = LEDs are under direct *SET:LED <XX> control.
+//                     When set, the automatic heartbeat/alarm/weather LED
+//                     logic is bypassed entirely.
+// g_led_override_val: raw LED mask applied during override.
+static bool    g_led_override = false;
+static uint8_t g_led_override_val = 0;
+
+// ── NTP Sync Indicator ────────────────────────────────────
+// g_ntp_synced:     true after receiving *NTP SYNC or a PC time-set command.
+//                   Lights LED7 to indicate the clock has been synchronised.
+// g_ntp_sync_time:  g_tick_ms of the last NTP sync.
+//                   LED7: fast-blinks for the first 3 s, then stays solid.
+static bool     g_ntp_synced = false;
+static uint32_t g_ntp_sync_time = 0;
+
+// ── GPIO Button Debounce ──────────────────────────────────
+// g_last_gpio_time: g_tick_ms of the last GPIO button scan.
+//                   USER1/USER2 have no hardware debounce; software only
+//                   reads them every 50 ms to reject contact bounce.
+static uint32_t g_last_gpio_time = 0;
+
+// ── Day / Night Mode ──────────────────────────────────────
+// g_night_mode: true = night mode.  BuildDisplay() shows only HH.MM
+//               (first 4 digits), blanks the seconds field.
+//               Toggled by *SET:MODE NIGHT / DAY.
 static bool     g_night_mode = false;
 
-// UART
+// ── UART Serial Buffer (§5) ───────────────────────────────
+// g_rx_buf[]:  RX ring buffer, filled byte-by-byte by UART ISR.
+// g_rx_idx:    write cursor into g_rx_buf (ISR writes, main clears).
+//              Must be volatile — shared between ISR and main loop.
+// g_rx_ready:  true when a line terminator (\r or \n) is received.
+//              ISR sets true → main loop calls ProcessCommand() → clears.
+//              Double-processing guard: ISR only sets when currently false.
+// g_tx_buf[]:  shared TX scratch buffer for UART_Tx / ProcessCommand /
+//              sprintf.  Single-threaded (main loop only), no lock needed.
 static char     g_rx_buf[SERIAL_BUF_MAX];
 static volatile uint16_t g_rx_idx = 0;
 static volatile bool     g_rx_ready = false;
+static volatile bool     g_rx_overflow = false;  // set when line exceeds 64 chars
 static char     g_tx_buf[SERIAL_BUF_MAX];
 
-// LED timers (count down from ~50 main loop iterations)
+// ── UART Activity LED Timers ──────────────────────────────
+// g_led_rx_timer: set to ~50 on UART RX; decremented each main-loop
+//                 iteration.  LED3 lit while >0 → RX activity flash.
+// g_led_tx_timer: set to ~50 on UART TX; same mechanism → TX activity flash.
+// g_tx_cooldown:  heartbeat suppression window.  After a command is processed,
+//                 set to g_tick_ms + 150.  The 1 Hz *EVT:DISP/LED heartbeat
+//                 skips sending while g_tick_ms < g_tx_cooldown, preventing
+//                 collision between command responses and periodic events.
 static uint8_t  g_led_rx_timer = 0;
 static uint8_t  g_led_tx_timer = 0;
-static uint32_t g_tx_cooldown = 0;  // Suppress heartbeats until this tick
+static uint32_t g_tx_cooldown = 0;
 
 // Forward declarations
 static uint8_t I2C_Write(uint8_t dev, uint8_t reg, uint8_t data);
@@ -185,16 +325,28 @@ static void Delay(uint32_t value) {
 }
 
 //=============================================================================
-// I2C Functions (matches FinalProject I2C0_WriteByte/I2C0_ReadByte exactly)
+// I2C0 Bit-Bang via TM4C DriverLib
+//
+// TM4C1294 I2C module operates as a single-master bus.  Each transaction is
+// built from primitive commands sent to I2CMasterControl():
+//   BURST_SEND_START  → send register addr, keep bus (no STOP)
+//   BURST_SEND_FINISH → send data byte, issue STOP
+//   SINGLE_SEND       → send register addr, issue STOP (for read setup)
+//   SINGLE_RECEIVE    → read one byte, issue STOP
+//
+// Must poll I2CMasterBusy() before every new command — the hardware
+// state machine is NOT re-entrant.
 //=============================================================================
 static uint8_t I2C_Write(uint8_t dev, uint8_t reg, uint8_t data) {
     uint8_t rop;
+    // 1. Start: send device addr (write) + register number
     while(I2CMasterBusy(I2C0_BASE)) {}
-    I2CMasterSlaveAddrSet(I2C0_BASE, dev, false);
+    I2CMasterSlaveAddrSet(I2C0_BASE, dev, false);            // false = write
     I2CMasterDataPut(I2C0_BASE, reg);
     I2CMasterControl(I2C0_BASE, I2C_MASTER_CMD_BURST_SEND_START);
     while(I2CMasterBusy(I2C0_BASE)) {}
-    rop = (uint8_t)I2CMasterErr(I2C0_BASE);
+    rop = (uint8_t)I2CMasterErr(I2C0_BASE);                 // clear error flag
+    // 2. Finish: send data byte, STOP
     I2CMasterDataPut(I2C0_BASE, data);
     I2CMasterControl(I2C0_BASE, I2C_MASTER_CMD_BURST_SEND_FINISH);
     while(I2CMasterBusy(I2C0_BASE)) {}
@@ -204,14 +356,16 @@ static uint8_t I2C_Write(uint8_t dev, uint8_t reg, uint8_t data) {
 
 static uint8_t I2C_Read(uint8_t dev, uint8_t reg) {
     uint8_t value, rop;
+    // 1. Write: send device addr (write) + register number, STOP
     while(I2CMasterBusy(I2C0_BASE)) {}
     I2CMasterSlaveAddrSet(I2C0_BASE, dev, false);
     I2CMasterDataPut(I2C0_BASE, reg);
     I2CMasterControl(I2C0_BASE, I2C_MASTER_CMD_SINGLE_SEND);
     while(I2CMasterBusBusy(I2C0_BASE)) {}
     rop = (uint8_t)I2CMasterErr(I2C0_BASE);
-    Delay(DELAY_I2C);
-    I2CMasterSlaveAddrSet(I2C0_BASE, dev, true);
+    Delay(DELAY_I2C);  // bus-direction turnaround
+    // 2. Read: re-address as read, receive one byte, STOP
+    I2CMasterSlaveAddrSet(I2C0_BASE, dev, true);             // true = read
     I2CMasterControl(I2C0_BASE, I2C_MASTER_CMD_SINGLE_RECEIVE);
     while(I2CMasterBusBusy(I2C0_BASE)) {}
     value = I2CMasterDataGet(I2C0_BASE);
@@ -220,35 +374,52 @@ static uint8_t I2C_Read(uint8_t dev, uint8_t reg) {
 }
 
 //=============================================================================
-// ReadKeys - returns RAW value (matches FinalProject ReadKey exactly)
-// Returns: bit=0 means key pressed (active low), 0xFF = no key pressed
-// Also merges GPIO buttons PJ0→bit0, PJ1→bit2
+// Key Scanning
+//
+// Two independent input paths (per §2.2 architecture):
+//   1. K1-K8 → TCA6424 Port0 via I2C0  (ReadKeys)
+//   2. USER1(PJ0) & USER2(PJ1) → GPIO  (ReadGpioButtons)
+//
+// Both are active-low with pull-ups: idle state reads 1, press reads 0.
+// Edge detection in main loop: lastX & ~curX captures 1→0 transitions.
 //=============================================================================
+// Read 8 I2C keys (K1-K8) — returns raw TCA6424 Port0 value.
+// bit=0 = key pressed.  0xFF = no key.
 static uint8_t ReadKeys(void) {
-    // Match FinalProject ReadKey exactly: read I2C port0 directly
     return I2C_Read(TCA6424_ADDR, TCA6424_INPUT0);
 }
 
-// Read GPIO buttons PJ0(USER1) and PJ1(USER2) — separate from I2C keys
-// Returns bit0=USER1 pressed, bit1=USER2 pressed (active low)
+// Read GPIO USER1/USER2 — returns bitmask:
+//   bit0=USER1 pressed, bit1=USER2 pressed  (active-low)
 static uint8_t ReadGpioButtons(void) {
     uint8_t result = 0;
+    // PJx read: pin reads 0 when pressed (pulled-up input)
     if((GPIOPinRead(USER1_PORT, USER1_PIN) & USER1_PIN) == 0) result |= 0x01;
     if((GPIOPinRead(USER2_PORT, USER2_PIN) & USER2_PIN) == 0) result |= 0x02;
     return result;
 }
 
 //=============================================================================
-// Display Functions
+// 7-Segment Dynamic Scanning (multiplexing)
+//
+// The 8-digit display shares a single 8-bit segment bus (TCA6424 Port1).
+// Only one digit is lit at a time — we strobe through digits 0-7 on Port2
+// (one-hot: bit i high = digit i active).  At ~2 ms/digit, a full refresh
+// takes ~16 ms → ~62 Hz, above the flicker-fusion threshold.
+//
+// DP (decimal point): Seg7Font entries 0-36 have no DP (bit7=0).
+// Entries 37-46 are the digit again with bit7=1 → adds DP on same digit.
+// LoadTime/LoadDate set DP by adding 37 to the base digit index.
 //=============================================================================
-// Scan all 8 digits — exact match of FinalProject Show()
-// At 20MHz: Delay(10000) × ~4 cycles = ~2ms per digit
 static void Show(uint8_t* buf) {
     int i;
     for(i = 0; i < 8; i++) {
+        // Strobe digit i on, push segment pattern
         I2C_Write(TCA6424_ADDR, TCA6424_OUTPUT2, (uint8_t)(1 << i));
         I2C_Write(TCA6424_ADDR, TCA6424_OUTPUT1, Seg7Font[buf[i]]);
+        // Hold ~2 ms (Delay(10000) ≈ 20k CPU cycles at 20 MHz ÷ ~4 = 2 ms)
         Delay(10000);
+        // Blank segments before switching digits to prevent ghosting
         I2C_Write(TCA6424_ADDR, TCA6424_OUTPUT1, 0x00);
     }
 }
@@ -300,14 +471,22 @@ static void LoadDate(uint8_t* buf, DateTime* t) {
 }
 
 //=============================================================================
-// LED Functions
+// LED Functions — PCA9557 8-bit I/O expander (active-low)
+//
+// PCA9557 OUTPUT register: 0 = LED ON, 1 = LED OFF (sink current).
+// We bitwise-NOT the mask so callers use positive logic (1=on, 0=off).
 //=============================================================================
 static void LED_Write(uint8_t mask) {
-    I2C_Write(PCA9557_ADDR, PCA9557_OUTPUT, ~mask); // active-low
+    I2C_Write(PCA9557_ADDR, PCA9557_OUTPUT, ~mask);
 }
 
 //=============================================================================
-// Buzzer Functions (matches FinalProject)
+// Buzzer — PK5 PWM (M0PWM7, Gen 3)
+//
+// PWM configured in count-down mode at ~523 Hz (musical C5).
+// Period = clock / freq - 1 = 20e6 / 523 - 1 ≈ 38241.
+// Duty = period / 2 (50% square wave).
+// PWM output is pre-enabled; BuzzerOn/BuzzerOff gate via PWMOutputState().
 //=============================================================================
 static void BuzzerInit(void) {
     uint32_t pwmClk = SysCtlClockGet();
@@ -318,6 +497,7 @@ static void BuzzerInit(void) {
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_PWM0)) {}
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOK)) {}
 
+    // Route M0PWM7 to PK5
     GPIOPinTypePWM(BUZZER_GPIO_PORT, BUZZER_GPIO_PIN);
     GPIOPinConfigure(GPIO_PK5_M0PWM7);
 
@@ -326,6 +506,7 @@ static void BuzzerInit(void) {
     PWMGenPeriodSet(BUZZER_PWM_BASE, BUZZER_PWM_GEN, load);
     PWMPulseWidthSet(BUZZER_PWM_BASE, BUZZER_PWM_OUT, load / 2);
     PWMGenEnable(BUZZER_PWM_BASE, BUZZER_PWM_GEN);
+    // Start with buzzer off
     PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
 }
 
@@ -528,7 +709,25 @@ static void BuildDisplay(void) {
         if(g_scroll_active && g_scroll_len > 0) {
             uint8_t j, idx;
             char c;
-            if(!g_reverse) {
+            // ≤8 chars: static display, left-aligned (or right-aligned in RIGHT mode), pad blanks
+            if(g_scroll_len <= 8) {
+                for(j = 0; j < 8; j++) {
+                    if(!g_reverse) {
+                        idx = j;
+                    } else {
+                        idx = 7 - j;
+                    }
+                    if(idx < g_scroll_len) {
+                        c = g_scroll_msg[idx];
+                        if(c >= '0' && c <= '9') g_disp_buf[j] = (uint8_t)(c - '0');
+                        else if(c >= 'A' && c <= 'Z') g_disp_buf[j] = (uint8_t)(c - 'A' + 10);
+                        else if(c >= 'a' && c <= 'z') g_disp_buf[j] = (uint8_t)(c - 'a' + 10);
+                        else g_disp_buf[j] = 36;
+                    } else {
+                        g_disp_buf[j] = 36;  // blank
+                    }
+                }
+            } else if(!g_reverse) {
                 for(j = 0; j < 8; j++) {
                     idx = (g_scroll_pos + j) % g_scroll_len;
                     c = g_scroll_msg[idx];
@@ -578,6 +777,9 @@ static void BuildDisplay(void) {
 //=============================================================================
 // UART Functions
 //=============================================================================
+// ── UART TX: blocking character-by-character send ────────
+// Used in main loop (not ISR context), safe to block.
+// g_led_tx_timer triggers brief LED3 flash for TX activity.
 static void UART_Tx(const char* s) {
     g_led_tx_timer = 50;
     while(*s) {
@@ -586,7 +788,10 @@ static void UART_Tx(const char* s) {
     }
 }
 
-// Remove spaces and convert to uppercase
+// ── Command Preprocessing ─────────────────────────────────
+// NormalizeCmd(): strip all spaces/TABs, uppercase everything.
+// Runs BEFORE abbreviation/command matching, so all downstream
+// comparison is case-insensitive and whitespace-agnostic (§5.1 rules 1+2).
 static void NormalizeCmd(char* buf) {
     char *r = buf, *w = buf;
     while(*r) {
@@ -676,6 +881,41 @@ static int HasWord(const char* s, const char* w) {
     return 0;
 }
 
+    // Check if any word in params is a valid abbreviation of templ
+static int HasKeyword(const char* params, const char* templ) {
+    const char* s = params;
+    while(*s) {
+        while(*s == ' ' || *s == '\t') s++;
+        if(!*s) break;
+        if(*s >= '0' && *s <= '9') { while(*s >= '0' && *s <= '9') s++; continue; }
+        const char* start = s;
+        while((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z')) s++;
+        int len = (int)(s - start);
+        if(len > 0) {
+            char word[16];
+            int i;
+            for(i = 0; i < len && i < 15; i++) word[i] = start[i];
+            word[i] = '\0';
+            if(IsAbbrev(word, templ)) return 1;
+        }
+    }
+    return 0;
+}
+
+// Count alphabetic words in params (for detecting unrecognized keywords)
+static int CountAlphaWords(const char* params) {
+    int cnt = 0;
+    const char* s = params;
+    while(*s) {
+        while(*s == ' ' || *s == '\t') s++;
+        if(!*s) break;
+        if(*s >= '0' && *s <= '9') { while(*s >= '0' && *s <= '9') s++; continue; }
+        while((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z')) s++;
+        cnt++;
+    }
+    return cnt;
+}
+
 // Send immediate *EVT:DISP after display-affecting commands
 static void SendImmediateDisp(void) {
     char evt[40];
@@ -697,15 +937,37 @@ static void SendImmediateDisp(void) {
     UART_Tx(evt);
 }
 
-// Cycle weather display on USER2 press — shows weather word on scroll
+// Show weather on USER2 press — displays "<temp>C <cond>" for 5 seconds (§18, req1.txt)
+// No weather data → "--C --"
 static void ShowWeather(void) {
-    const char* w; uint8_t i;
+    int8_t t; const char* w; int pos;
+    t = g_weather_temp;
     w = g_weather_msgs[g_weather_type];
-    for(i = 0; w[i]; i++) g_scroll_msg[i] = w[i];
-    g_scroll_len = i;
+    if(!g_wx_received) {
+        g_scroll_len = 6;
+        g_scroll_msg[0] = '-'; g_scroll_msg[1] = '-';
+        g_scroll_msg[2] = 'C'; g_scroll_msg[3] = ' ';
+        g_scroll_msg[4] = '-'; g_scroll_msg[5] = '-';
+        g_scroll_msg[6] = '\0';
+    } else {
+        pos = 0;
+        if(t < 0) { t = (int8_t)(-t); }
+        if(t >= 10) { g_scroll_msg[pos] = (char)('0' + (t / 10)); pos++; }
+        g_scroll_msg[pos] = (char)('0' + (t % 10)); pos++;
+        g_scroll_msg[pos] = 'C'; pos++;
+        g_scroll_msg[pos] = ' '; pos++;
+        if(w[0]) { g_scroll_msg[pos] = w[0]; pos++; }
+        if(w[1]) { g_scroll_msg[pos] = w[1]; pos++; }
+        if(w[2]) { g_scroll_msg[pos] = w[2]; pos++; }
+        g_scroll_msg[pos] = '\0';
+        g_scroll_len = (uint8_t)pos;
+    }
     g_scroll_pos = 0;
+    g_scroll_wrap_count = 0;
     g_scroll_active = true;
     g_scroll_next = g_tick_ms;
+    // Auto-return after 5 seconds (FAQ Q7 / req1.txt §18)
+    g_scroll_auto_clear = g_tick_ms + 5000;
     g_disp_dirty = true;
 }
 
@@ -724,15 +986,19 @@ static void ProcessCommand(char* cmd) {
             while(*msg == ' ' || *msg == '\t') msg++;
             len = 0;
             while(*msg && *msg != '\r' && *msg != '\n' && len < 63) {
-                g_scroll_msg[len] = (char)((*msg >= 'a' && *msg <= 'z') ? *msg - 32 : *msg);
+                g_scroll_msg[len] = *msg;  // Preserve original case (FAQ Q11)
                 len++;
                 msg++;
             }
             g_scroll_msg[len] = '\0';
             g_scroll_len = len;
             g_scroll_pos = 0;
+            g_scroll_wrap_count = 0;
             g_scroll_active = (len > 0);
             g_scroll_next = g_tick_ms;
+            // ≤8 char messages: static display 2.5s then auto-return (FAQ Q7)
+            if(len <= 8) g_scroll_auto_clear = g_tick_ms + 2500;
+            else g_scroll_auto_clear = 0;
             g_disp_dirty = true;
             UART_Tx("OK\r\n");
             // Build *EVT:DISP for scroll message
@@ -740,6 +1006,7 @@ static void ProcessCommand(char* cmd) {
                 for(j = 0; j < 8; j++) {
                     if(j < len) {
                         cc = g_scroll_msg[j];
+                        if(cc >= 'a' && cc <= 'z') cc = (char)(cc - 32);
                         d8[j] = (cc == ' ') ? '_' : cc;
                     } else d8[j] = '_';
                 }
@@ -747,6 +1014,7 @@ static void ProcessCommand(char* cmd) {
                 for(j = 0; j < 8; j++) {
                     if(j < len) {
                         cc = g_scroll_msg[j];
+                        if(cc >= 'a' && cc <= 'z') cc = (char)(cc - 32);
                         d8[7-j] = (cc == ' ') ? '_' : cc;
                     } else d8[7-j] = '_';
                 }
@@ -777,20 +1045,34 @@ static void ProcessCommand(char* cmd) {
         }
         if(ok && (cmd[pi] == ' ' || cmd[pi] == '\t')) {
             params = cmd + pi;
-            hasYr = HasWord(params, "YEAR");
-            hasMo = HasWord(params, "MONTH");
-            hasDa = HasWord(params, "DATE");
+            hasYr = HasKeyword(params, "YEAR");
+            hasMo = HasKeyword(params, "MONTH");
+            hasDa = HasKeyword(params, "DATE");
             n = ExtractInts(params, nums, 3);
+            // Reject unrecognized parameter keywords
+            if((hasYr + hasMo + hasDa) < CountAlphaWords(params)) {
+                UART_Tx("ERROR UNKNOWN PARAM\r\n"); return;
+            }
             if(hasYr || hasMo || hasDa) {
                 vi = 0;
-                if(hasYr && vi < n && nums[vi] >= 2020 && nums[vi] <= 2099) { g_now.year = (uint16_t)nums[vi]; vi++; }
-                if(hasMo && vi < n && nums[vi] >= 1 && nums[vi] <= 12)       { g_now.month = (uint8_t)nums[vi]; vi++; }
-                if(hasDa && vi < n && nums[vi] >= 1 && nums[vi] <= 31)       { g_now.day = (uint8_t)nums[vi]; vi++; }
+                if(hasYr) {
+                    if(vi < n && nums[vi] >= 2020 && nums[vi] <= 2099) { g_now.year = (uint16_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasMo) {
+                    if(vi < n && nums[vi] >= 1 && nums[vi] <= 12) { g_now.month = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasDa) {
+                    if(vi < n && nums[vi] >= 1 && nums[vi] <= 31) { g_now.day = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
             } else if(n >= 3) {
                 if(nums[0] >= 2020 && nums[0] <= 2099) g_now.year = (uint16_t)nums[0];
                 if(nums[1] >= 1 && nums[1] <= 12) g_now.month = (uint8_t)nums[1];
                 if(nums[2] >= 1 && nums[2] <= 31) g_now.day = (uint8_t)nums[2];
             }
+            g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0;
             g_disp_dirty = true;
             SendImmediateDisp();
             UART_Tx("OK\r\n");
@@ -798,6 +1080,8 @@ static void ProcessCommand(char* cmd) {
                     g_now.year, g_now.month, g_now.day);
             UART_Tx(evtBuf);
             g_led_rx_timer = 200;  // Extended LED flash for sync indication
+            g_ntp_synced = true;
+            g_ntp_sync_time = g_tick_ms;
             return;
         }
 
@@ -811,20 +1095,34 @@ static void ProcessCommand(char* cmd) {
         }
         if(ok && (cmd[pi] == ' ' || cmd[pi] == '\t')) {
             params = cmd + pi;
-            hasHr = HasWord(params, "HOUR");
-            hasMi = HasWord(params, "MIN");
-            hasSe = HasWord(params, "SEC");
+            hasHr = HasKeyword(params, "HOUR");
+            hasMi = HasKeyword(params, "MINute");
+            hasSe = HasKeyword(params, "SEC");
             n = ExtractInts(params, nums, 3);
+            // Reject unrecognized parameter keywords
+            if((hasHr + hasMi + hasSe) < CountAlphaWords(params)) {
+                UART_Tx("ERROR UNKNOWN PARAM\r\n"); return;
+            }
             if(hasHr || hasMi || hasSe) {
                 vi = 0;
-                if(hasHr && vi < n && nums[vi] <= 23) { g_now.hour = (uint8_t)nums[vi]; vi++; }
-                if(hasMi && vi < n && nums[vi] <= 59) { g_now.minute = (uint8_t)nums[vi]; vi++; }
-                if(hasSe && vi < n && nums[vi] <= 59) { g_now.second = (uint8_t)nums[vi]; vi++; }
+                if(hasHr) {
+                    if(vi < n && nums[vi] <= 23) { g_now.hour = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasMi) {
+                    if(vi < n && nums[vi] <= 59) { g_now.minute = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasSe) {
+                    if(vi < n && nums[vi] <= 59) { g_now.second = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
             } else if(n >= 3) {
                 if(nums[0] <= 23) g_now.hour = (uint8_t)nums[0];
                 if(nums[1] <= 59) g_now.minute = (uint8_t)nums[1];
                 if(nums[2] <= 59) g_now.second = (uint8_t)nums[2];
             }
+            g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0;
             g_disp_dirty = true;
             SendImmediateDisp();
             UART_Tx("OK\r\n");
@@ -832,6 +1130,8 @@ static void ProcessCommand(char* cmd) {
                     g_now.hour, g_now.minute, g_now.second);
             UART_Tx(evtBuf);
             g_led_rx_timer = 200;  // Extended LED flash for sync indication
+            g_ntp_synced = true;
+            g_ntp_sync_time = g_tick_ms;
             return;
         }
 
@@ -845,15 +1145,37 @@ static void ProcessCommand(char* cmd) {
         }
         if(ok && (cmd[pi] == ' ' || cmd[pi] == '\t')) {
             params = cmd + pi;
-            hasHr = HasWord(params, "HOUR");
-            hasMi = HasWord(params, "MIN");
-            hasSe = HasWord(params, "SEC");
+            // *SET:ALARM OFF
+            if(HasWord(params, "OFF")) {
+                g_alarm_enable = false;
+                g_alarm_ringing = false;
+                BuzzerOff();
+                UART_Tx("OK\r\n");
+                UART_Tx("*EVT:ALARM_OFF\r\n");
+                return;
+            }
+            hasHr = HasKeyword(params, "HOUR");
+            hasMi = HasKeyword(params, "MINute");
+            hasSe = HasKeyword(params, "SEC");
             n = ExtractInts(params, nums, 3);
+            // Reject unrecognized parameter keywords
+            if((hasHr + hasMi + hasSe) < CountAlphaWords(params)) {
+                UART_Tx("ERROR UNKNOWN PARAM\r\n"); return;
+            }
             if(hasHr || hasMi || hasSe) {
                 vi = 0;
-                if(hasHr && vi < n && nums[vi] <= 23) { g_alarm.hour = (uint8_t)nums[vi]; vi++; }
-                if(hasMi && vi < n && nums[vi] <= 59) { g_alarm.minute = (uint8_t)nums[vi]; vi++; }
-                if(hasSe && vi < n && nums[vi] <= 59) { g_alarm.second = (uint8_t)nums[vi]; vi++; }
+                if(hasHr) {
+                    if(vi < n && nums[vi] <= 23) { g_alarm.hour = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasMi) {
+                    if(vi < n && nums[vi] <= 59) { g_alarm.minute = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
+                if(hasSe) {
+                    if(vi < n && nums[vi] <= 59) { g_alarm.second = (uint8_t)nums[vi]; vi++; }
+                    else { UART_Tx("ERROR RANGE\r\n"); return; }
+                }
             } else if(n >= 3) {
                 if(nums[0] <= 23) g_alarm.hour = (uint8_t)nums[0];
                 if(nums[1] <= 59) g_alarm.minute = (uint8_t)nums[1];
@@ -869,19 +1191,20 @@ static void ProcessCommand(char* cmd) {
             return;
         }
 
-        // *SET:WEATHER — handle before NormalizeCmd to preserve spaces
-        // Format: *SET:WEATHER <TYPE> [<TEMP>]
-        // TYPE: SUNNY|CLOUD|RAINY|SNOW|WINDY, TEMP: optional temperature in Celsius
+        // *SET:WEA — handle before NormalizeCmd to preserve spaces
+        // Format: *SET:WEA <T> <COND>  (COND=SUN/CLD/OVC/RAI/SNO/FOG)
+        // Abbrev: *SET:WEA, *SET:WEAT, *SET:WEATH, *SET:WEATHER (WEA required)
         {
-            int abn = AbbrevMatch(cmd, "*SET:WEATher");
+            int abn = AbbrevMatch(cmd, "*SET:WEAther");
             if(abn > 0 && (cmd[abn] == ' ' || cmd[abn] == '\t')) {
                 char* wx = cmd + abn;
                 while(*wx == ' ' || *wx == '\t') wx++;
-                if(HasWord(wx, "SUNNY"))      g_weather_type = 0;
-                else if(HasWord(wx, "CLOUD")) g_weather_type = 1;
-                else if(HasWord(wx, "RAINY")) g_weather_type = 2;
-                else if(HasWord(wx, "SNOW"))  g_weather_type = 3;
-                else if(HasWord(wx, "WINDY")) g_weather_type = 4;
+                if(HasWord(wx, "SUN"))      g_weather_type = 0;
+                else if(HasWord(wx, "CLD")) g_weather_type = 1;
+                else if(HasWord(wx, "OVC")) g_weather_type = 2;
+                else if(HasWord(wx, "RAI")) g_weather_type = 3;
+                else if(HasWord(wx, "SNO")) g_weather_type = 4;
+                else if(HasWord(wx, "FOG")) g_weather_type = 5;
                 {
                     int nums[2];
                     int n = ExtractInts(wx, nums, 2);
@@ -893,6 +1216,32 @@ static void ProcessCommand(char* cmd) {
                 return;
             }
         }
+
+        // *SET:BEEP <ms> — handle before NormalizeCmd to preserve space
+        // Format: *SET:BEEP <10-5000>
+        {
+            int abn = AbbrevMatch(cmd, "*SET:BEEp");
+            if(abn > 0 && (cmd[abn] == ' ' || cmd[abn] == '\t')) {
+                int nums[1];
+                char* bp = cmd + abn;
+                int n = ExtractInts(bp, nums, 1);
+                if(n >= 1 && nums[0] >= 10 && nums[0] <= 5000) {
+                    g_beep_end = g_tick_ms + (uint32_t)nums[0];
+                    BuzzerOn();
+                    UART_Tx("OK\r\n");
+                } else {
+                    UART_Tx("ERROR RANGE\r\n");
+                }
+                return;
+            }
+        }
+    }
+
+    // *NTP SYNC — PC notification after time set (check before NormalizeCmd)
+    if(strncmp(cmd, "*NTP SYNC", 9) == 0 || strncmp(cmd, "*NTP", 4) == 0) {
+        g_ntp_synced = true;
+        g_ntp_sync_time = g_tick_ms;
+        UART_Tx("OK\r\n"); return;
     }
 
     NormalizeCmd(cmd);
@@ -917,7 +1266,14 @@ static void ProcessCommand(char* cmd) {
         g_state = STATE_NORMAL;
         g_scroll_active = false;
         g_scroll_len = 0;
+        g_scroll_wrap_count = 0;
+        g_scroll_auto_clear = 0;
         g_night_mode = false;
+        g_led_override = false;
+        g_led_override_val = 0;
+        g_beep_end = 0;
+        BuzzerOff();
+        g_ntp_synced = false;
         g_disp_dirty = true;
         SendImmediateDisp();
         UART_Tx("OK\r\n");
@@ -985,8 +1341,11 @@ static void ProcessCommand(char* cmd) {
                 else if(strcmp(keyname, "SAVE") == 0) { EditSave(); SendImmediateDisp(); }
                 else if(strcmp(keyname, "DISP") == 0) {
                     if(g_state == STATE_NORMAL) {
-                        if(g_scroll_active) { g_scroll_active = false; }
-                        else { g_disp_mode = (g_disp_mode + 1) % MODE_COUNT; }
+                        if(g_scroll_active) {
+                            g_scroll_active = false;
+                            g_scroll_auto_clear = 0;
+                            g_scroll_wrap_count = 0;
+                        } else { g_disp_mode = (g_disp_mode + 1) % MODE_COUNT; }
                         g_disp_dirty = true;
                     }
                     SendImmediateDisp();
@@ -994,9 +1353,35 @@ static void ProcessCommand(char* cmd) {
                 else if(strcmp(keyname, "SPEED") == 0)  { g_scroll_speed = !g_scroll_speed; }
                 else if(strcmp(keyname, "FORMAT") == 0) { g_reverse = !g_reverse; g_disp_dirty = true; SendImmediateDisp(); }
                 else if(strcmp(keyname, "EXT") == 0)    {}
-                else if(strcmp(keyname, "USER1") == 0)  { UART_Tx("*EVT:KEY USER1\r\n"); }
+                else if(strcmp(keyname, "USER1") == 0)  {
+                    BuzzerOn();
+                    g_beep_end = g_tick_ms + 30;  // click feedback, no EVT:KEY to avoid loop
+                }
                 else if(strcmp(keyname, "USER2") == 0)  { ShowWeather(); SendImmediateDisp(); }
                 else { UART_Tx("ERROR BAD KEY\r\n"); return; }
+                UART_Tx("OK\r\n"); return;
+            }
+        }
+
+        // *SET:LED <hex> — direct LED takeover (§14, req1.txt)
+        {
+            int ln = AbbrevMatch(param, "LED");
+            if(ln > 0) {
+                char* hex = param + ln;
+                uint8_t val = 0;
+                int hi, lo;
+                hi = hex[0]; lo = hex[1];
+                if(hi >= '0' && hi <= '9') val |= (uint8_t)((hi - '0') << 4);
+                else if(hi >= 'A' && hi <= 'F') val |= (uint8_t)((hi - 'A' + 10) << 4);
+                if(lo >= '0' && lo <= '9') val |= (uint8_t)(lo - '0');
+                else if(lo >= 'A' && lo <= 'F') val |= (uint8_t)(lo - 'A' + 10);
+                if(val == 0x00) {
+                    g_led_override = false;
+                    g_led_override_val = 0;
+                } else {
+                    g_led_override = true;
+                    g_led_override_val = val;
+                }
                 UART_Tx("OK\r\n"); return;
             }
         }
@@ -1013,7 +1398,10 @@ static void ProcessCommand(char* cmd) {
             if(!g_reverse)
                 sprintf(g_tx_buf, "OK %02d.%02d.%02d\r\n", g_now.hour, g_now.minute, g_now.second);
             else
-                sprintf(g_tx_buf, "OK %02d.%02d.%02d\r\n", g_now.second, g_now.minute, g_now.hour);
+                sprintf(g_tx_buf, "OK %d%d.%d%d.%d%d\r\n",
+                    g_now.second%10, g_now.second/10,
+                    g_now.minute%10, g_now.minute/10,
+                    g_now.hour%10, g_now.hour/10);
             UART_Tx(g_tx_buf); return;
         }
 
@@ -1022,7 +1410,10 @@ static void ProcessCommand(char* cmd) {
             if(!g_reverse)
                 sprintf(g_tx_buf, "OK %04d.%02d.%02d\r\n", g_now.year, g_now.month, g_now.day);
             else
-                sprintf(g_tx_buf, "OK %02d.%02d.%04d\r\n", g_now.day, g_now.month, g_now.year);
+                sprintf(g_tx_buf, "OK %d%d.%d%d.%d%d%d%d\r\n",
+                    g_now.day%10, g_now.day/10,
+                    g_now.month%10, g_now.month/10,
+                    g_now.year%10, (g_now.year/10)%10, (g_now.year/100)%10, (g_now.year/1000)%10);
             UART_Tx(g_tx_buf); return;
         }
 
@@ -1031,7 +1422,10 @@ static void ProcessCommand(char* cmd) {
             if(!g_reverse)
                 sprintf(g_tx_buf, "OK %02d.%02d.%02d\r\n", g_alarm.hour, g_alarm.minute, g_alarm.second);
             else
-                sprintf(g_tx_buf, "OK %02d.%02d.%02d\r\n", g_alarm.second, g_alarm.minute, g_alarm.hour);
+                sprintf(g_tx_buf, "OK %d%d.%d%d.%d%d\r\n",
+                    g_alarm.second%10, g_alarm.second/10,
+                    g_alarm.minute%10, g_alarm.minute/10,
+                    g_alarm.hour%10, g_alarm.hour/10);
             UART_Tx(g_tx_buf); return;
         }
 
@@ -1052,58 +1446,94 @@ static void ProcessCommand(char* cmd) {
 }
 
 //=============================================================================
-// Init Functions
+// Hardware Initialization
+//
+// Init order in main(): Clock → SysTick → GPIO → I2C → UART → Buzzer
+// Peripherals must be enabled (SysCtlPeripheralEnable) and confirmed ready
+// (SysCtlPeripheralReady) before any register access — TM4C hard-faults
+// on access to a disabled peripheral.
 //=============================================================================
+
+// ── System Clock: internal 16 MHz osc → PLL → 20 MHz ─────
+// SYSCTL_OSC_INT: use internal precision oscillator (no external crystal)
+// SYSCTL_USE_PLL: route through PLL (VCO at 480 MHz, ÷24 = 20 MHz)
+// SYSCTL_XTAL_16MHZ: required even for internal osc (sets PLL reference divisor)
 static void ClockInit(void) {
-    // Match FinalProject exact clock config: internal 16MHz osc + PLL → 20MHz
     g_sysClock = SysCtlClockFreqSet((SYSCTL_XTAL_16MHZ |
                                       SYSCTL_OSC_INT |
                                       SYSCTL_USE_PLL |
                                       SYSCTL_CFG_VCO_480), 20000000);
 }
 
+// ── GPIO: PJ0/PJ1 (USER1/USER2), PF0 (spare) ─────────────
+// TM4C1294 locks PJ0 (NMI) and PJ1 after reset for safety.
+// To reconfigure as GPIO input:
+//   1. Write GPIO_LOCK_KEY (0x4C4F434B) to GPIO_O_LOCK (base+0x520)
+//   2. Write 0x03 to GPIO_O_CR (base+0x524) to uncommit PJ0+PJ1
+//   3. Now GPIOPinTypeGPIOInput / GPIOPadConfigSet will take effect
+// Pull-up (STD_WPU): idle=high, button press pulls to GND → reads 0.
 static void GPIOInit(void) {
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOJ);
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOJ)) {}
+    // Unlock PJ0/PJ1 commit protection
+    HWREG(GPIO_PORTJ_BASE + 0x520) = 0x4C4F434B;  // GPIO_O_LOCK
+    HWREG(GPIO_PORTJ_BASE + 0x524) = 0x03;          // GPIO_O_CR: uncommit bit0+bit1
+    // Configure as inputs with internal pull-up
     GPIOPinTypeGPIOInput(USER1_PORT, USER1_PIN | USER2_PIN);
     GPIOPadConfigSet(USER1_PORT, USER1_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
     GPIOPadConfigSet(USER2_PORT, USER2_PIN, GPIO_STRENGTH_2MA, GPIO_PIN_TYPE_STD_WPU);
 
+    // PF0: spare output (available for debug toggle)
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOF);
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOF)) {}
     GPIOPinTypeGPIOOutput(GPIO_PORTF_BASE, GPIO_PIN_0);
 }
 
+// ── I2C0: PB2=SCL, PB3=SDA, 400 kHz ──────────────────────
+// Bus topology: single master (TM4C) → TCA6424 (0x22) + PCA9557 (0x18)
+// TCA6424 Config:
+//   Port0: 8× input  (K1-K8 push buttons)
+//   Port1: 8× output (7-seg segment cathodes a-g+dp)
+//   Port2: 8× output (digit common-anode strobes, one-hot)
+// PCA9557 Config:
+//   All 8 pins output, initially all off (0xFF = active-low off)
 static void I2CInit(void) {
     SysCtlPeripheralEnable(SYSCTL_PERIPH_I2C0);
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOB);
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_I2C0)) {}
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOB)) {}
 
+    // Pin mux: PB2 → I2C0SCL, PB3 → I2C0SDA
     GPIOPinConfigure(GPIO_PB2_I2C0SCL);
     GPIOPinConfigure(GPIO_PB3_I2C0SDA);
     GPIOPinTypeI2CSCL(GPIO_PORTB_BASE, GPIO_PIN_2);
     GPIOPinTypeI2C(GPIO_PORTB_BASE, GPIO_PIN_3);
 
-    I2CMasterInitExpClk(I2C0_BASE, g_sysClock, true);  // 400kHz
+    I2CMasterInitExpClk(I2C0_BASE, g_sysClock, true);  // true = 400 kHz (fast mode)
     I2CMasterEnable(I2C0_BASE);
 
-    // Configure TCA6424
+    // Configure TCA6424 — 24-bit I/O expander for keys + 7-seg
     I2C_Write(TCA6424_ADDR, TCA6424_CONFIG0, 0xFF); // Port0: all inputs (keys)
     I2C_Write(TCA6424_ADDR, TCA6424_CONFIG1, 0x00); // Port1: all outputs (segments)
     I2C_Write(TCA6424_ADDR, TCA6424_CONFIG2, 0x00); // Port2: all outputs (digits)
 
-    // Configure PCA9557
+    // Configure PCA9557 — 8-bit I/O expander for LED bar
     I2C_Write(PCA9557_ADDR, PCA9557_CONFIG, 0x00);    // All outputs
     I2C_Write(PCA9557_ADDR, PCA9557_OUTPUT, 0xFF);    // All LEDs off
 }
 
+// ── UART0: PA0=RX, PA1=TX, 115200 8N1 ────────────────────
+// Interrupt-driven RX: UART0IntHandler fires on RX (byte received) or
+// RT (receive timeout — 32-bit periods of idle after last byte).
+// TX is synchronous (UARTCharPut blocks if FIFO full), safe to call
+// from main loop since baud rate >> command rate.
 static void UARTInit(void) {
     SysCtlPeripheralEnable(SYSCTL_PERIPH_UART0);
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_UART0)) {}
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA)) {}
 
+    // Pin mux: PA0 → U0RX, PA1 → U0TX
     GPIOPinConfigure(GPIO_PA0_U0RX);
     GPIOPinConfigure(GPIO_PA1_U0TX);
     GPIOPinTypeUART(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
@@ -1113,24 +1543,38 @@ static void UARTInit(void) {
                         UART_CONFIG_PAR_NONE);
 }
 
+// ── SysTick: Cortex-M4 24-bit down-counter, 1 ms period ──
+// SysTickIntHandler increments g_tick_ms.  Main loop derives:
+//   1000 ms → 1-second tick (TimeTick)
+//   250 ms  → edit blink toggle
+//   50 ms   → GPIO debounce
+//   500/250 ms → scroll advance (slow/fast)
 static void SysTickInit(void) {
-    SysTickPeriodSet(g_sysClock / 1000);  // 1ms
+    SysTickPeriodSet(g_sysClock / 1000);  // 20000 cycles = 1 ms at 20 MHz
     SysTickIntEnable();
     SysTickEnable();
 }
 
 //=============================================================================
 // Boot Animation (§3.1)
+//
+// Sequence (total ~6 seconds):
+//   1. All-8s flash ×5 (~3.2s):  LEDs full on/off + 7-seg "88888888"/blank
+//   2. Student ID (~2s):          last 8 digits of student number
+//   3. Name pinyin (~2s):         up to 8 uppercase letters
+//   4. Version number (~1s):      "V1.0" left-aligned
+// LED patterns change per phase so viewer can distinguish them.
 //=============================================================================
 static void BootAnimation(void) {
     int i, j;
+    // Each array entry is a Seg7Font[] index (0-9=digits, 10-35=A-Z, 36=blank)
     uint8_t id[]   = {5,0,9,1,0,0,5,4};
-    uint8_t name[] = {17,30,10,23,16,33,29,10};
-    uint8_t ver[]  = {31,1,36,0,36,36,36,36};
+    uint8_t name[] = {17,30,10,23,16,33,29,10};  // H,U,A,N,G,H,U,A (pinyin encoding)
+    uint8_t ver[]  = {31,1,36,0,36,36,36,36};    // V,1,_,0,_,_,_,_
     uint8_t all8[] = {8,8,8,8,8,8,8,8};
     uint8_t blank[] = {36,36,36,36,36,36,36,36};
 
-    // All 8s + LED flash 5 times (on ~400ms, off ~240ms each)
+    // Phase 1: flash all-8s ×5 (LED blink synchronous with 7-seg)
     for(i = 0; i < 5; i++) {
         LED_Write(0xFF);
         for(j = 0; j < 25; j++) Show(all8);
@@ -1138,19 +1582,19 @@ static void BootAnimation(void) {
         for(j = 0; j < 15; j++) Show(blank);
     }
 
-    // Student ID (~2 seconds)
-    LED_Write(0xAA);
+    // Phase 2: student ID
+    LED_Write(0xAA);  // alternating LEDs
     for(j = 0; j < 125; j++) Show(id);
 
-    // Name (~2 seconds)
-    LED_Write(0x55);
+    // Phase 3: name pinyin
+    LED_Write(0x55);  // complementary alternating
     for(j = 0; j < 125; j++) Show(name);
 
-    // Version (~1 second)
+    // Phase 4: version number
     LED_Write(0x00);
     for(j = 0; j < 60; j++) Show(ver);
 
-    // Clear display
+    // Clear display after boot
     LED_Write(0x00);
     for(i = 0; i < 8; i++) {
         I2C_Write(TCA6424_ADDR, TCA6424_OUTPUT2, (uint8_t)(1 << i));
@@ -1161,40 +1605,73 @@ static void BootAnimation(void) {
 //=============================================================================
 // Interrupt Handlers
 //=============================================================================
+
+// SysTick: Cortex-M4 built-in timer, fires every 1 ms.
+// g_tick_ms is the global millisecond counter — all timing derives from it.
+// ISR priority = 0x0E0 (lowest), so UART ISR can preempt.
 void SysTickIntHandler(void) {
     g_tick_ms++;
 }
 
+// UART0: fires on RX (byte received) or RT (receive timeout — 32 bit-times
+// of idle, ~2.8 ms at 115200).  RT catches the end of a burst so we can
+// process the complete line without a framing protocol.
+//
+// RX flow: bytes accumulate in g_rx_buf[].  \r or \n → set g_rx_ready,
+// main loop picks up the complete command via ProcessCommand().
+//   g_rx_ready guard: prevents double-processing if two terminators arrive
+//   before main loop drains the buffer.
+//
+// ISR priority = 3 (group 3 → preempts SysTick which is at 0x0E).
 void UART0IntHandler(void) {
-    uint32_t status = UARTIntStatus(UART0_BASE, true);
-    UARTIntClear(UART0_BASE, status);
+    uint32_t status = UARTIntStatus(UART0_BASE, true); // get status
+    UARTIntClear(UART0_BASE, status); // clear status
 
     if(status & (UART_INT_RX | UART_INT_RT)) {
         while(UARTCharsAvail(UART0_BASE)) {
             int32_t c = UARTCharGetNonBlocking(UART0_BASE);
             if(c == -1) break;
-            g_led_rx_timer = 50;
+            g_led_rx_timer = 50;  // ~50 main-loop iterations = brief flash
 
+            // Line terminators: \r, \n, or both — accept any
             if(c == '\r' || c == '\n') {
-                if(g_rx_idx > 0) {
+                if(g_rx_overflow) {
+                    // Line exceeded 64 chars — flag for main loop to send error
+                    g_rx_ready = true;
+                    g_rx_idx = 0;
+                    continue;
+                }
+                if(g_rx_idx > 0 && !g_rx_ready) {
                     g_rx_buf[g_rx_idx] = '\0';
                     g_rx_ready = true;
                 }
-                g_rx_idx = 0;
+                g_rx_idx = 0;  // reset for next line
                 continue;
             }
-            if(g_rx_idx < SERIAL_BUF_MAX - 1) {
-                g_rx_buf[g_rx_idx++] = (char)c;
+            // §5.2: line length > 64 → flag overflow, drain remaining bytes
+            if(g_rx_overflow) continue;
+            if(g_rx_idx >= 64) {
+                g_rx_overflow = true;
+                continue;
             }
+            g_rx_buf[g_rx_idx++] = (char)c;
         }
     }
 }
 
 //=============================================================================
-// Main
+// Main — Super-Loop Architecture
+//
+// The system runs a bare-metal super-loop (no RTOS):
+//   1. Init all hardware (Clock → SysTick → GPIO → I2C → UART → Buzzer)
+//   2. Boot animation (~6s, blocks until done)
+//   3. Forever: Show → ReadKeys → ProcessKey → CheckAlarm → ProcessUART
+//
+// Timing derives from g_tick_ms (SysTick 1ms ISR).  No delay loops in the
+// main path — Show() provides the dominant loop period (~16ms per full scan).
 //=============================================================================
 int main(void) {
-    // Hardware init
+    // ── Hardware Init (order matters: clock first, then everything else) ──
     ClockInit();
     SysTickInit();
     GPIOInit();
@@ -1202,7 +1679,7 @@ int main(void) {
     UARTInit();
     BuzzerInit();
 
-    // State init (matches FinalProject initial values)
+    // ── Default State ───────────────────────────────────────
     g_now.year = 2026; g_now.month = 6; g_now.day = 1;
     g_now.hour = 12; g_now.minute = 0; g_now.second = 0;
     g_alarm.hour = 0; g_alarm.minute = 0; g_alarm.second = 15;
@@ -1210,21 +1687,24 @@ int main(void) {
     g_state = STATE_NORMAL;
     g_disp_mode = MODE_TIME;
 
-    // Initialize display buffer
     LoadTime(g_disp_buf, &g_now);
 
-    // UART interrupts
+    // ── UART Interrupt Setup ────────────────────────────────
+    // Enable RX (byte received) and RT (receive timeout) interrupts
     UARTIntEnable(UART0_BASE, UART_INT_RX | UART_INT_RT);
     IntEnable(INT_UART0);
 
-    // Interrupt priority: UART above SysTick (matching FinalProject)
+    // NVIC priority: 3-bit group / 0-bit sub priority.
+    //   UART0  = 3 (preempt group 3, 4 groups total)
+    //   SysTick = 0x0E0 (split: group 7, no subpriority)
+    // Lower number = higher priority → UART preempts SysTick.
     IntPriorityGroupingSet(3);
     IntPrioritySet(INT_UART0, 3);
     IntPrioritySet(FAULT_SYSTICK, 0x0e0);
 
     IntMasterEnable();
 
-    // Boot animation
+    // ── Boot Animation (~6s, blocks) ─────────────────────
     BootAnimation();
 
     // Capture stable key state after boot animation to avoid false edge
@@ -1291,6 +1771,8 @@ int main(void) {
                         if(g_state == STATE_NORMAL) {
                             if(g_scroll_active) {
                                 g_scroll_active = false;
+                                g_scroll_auto_clear = 0;
+                                g_scroll_wrap_count = 0;
                             } else {
                                 g_disp_mode = (g_disp_mode + 1) % MODE_COUNT;
                             }
@@ -1299,14 +1781,17 @@ int main(void) {
                         break;
                     case 0x20: UART_Tx("*EVT:KEY SPEED\r\n");              // SW6: SPEED
                         g_scroll_speed = !g_scroll_speed;
+                        if(g_scroll_active) { g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0; g_disp_dirty = true; }
                         if(g_state != STATE_NORMAL) g_edit_idle = g_tick_ms;
                         break;
                     case 0x40: UART_Tx("*EVT:KEY FORMAT\r\n");             // SW7: FORMAT
                         g_reverse = !g_reverse;
+                        if(g_scroll_active) { g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0; }
                         g_disp_dirty = true;
                         if(g_state != STATE_NORMAL) g_edit_idle = g_tick_ms;
                         break;
                     case 0x80: UART_Tx("*EVT:KEY EXT\r\n");                // SW8: EXT
+                        if(g_scroll_active) { g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0; g_disp_dirty = true; }
                         if(g_state != STATE_NORMAL) g_edit_idle = g_tick_ms;
                         break;
                 }
@@ -1342,12 +1827,17 @@ int main(void) {
         // --- I2C Key handling done ---
 
         // --- GPIO button handling (USER1=PJ0, USER2=PJ1) ---
+        // 50ms debounce: ignore transitions within 50ms of the last one
         {
             uint8_t curGpio = ReadGpioButtons();
-            if(curGpio != lastGpio) {
+            if(curGpio != lastGpio && (g_tick_ms - g_last_gpio_time) >= 50) {
+                g_last_gpio_time = g_tick_ms;
                 uint8_t gpioPressed = ~lastGpio & curGpio;  // 0→1 transition (ReadGpioButtons returns 1=press)
                 if(gpioPressed & 0x01) {  // USER1: request PC time sync
+                    BuzzerOn();
+                    g_beep_end = g_tick_ms + 30;  // 30ms audible click for diag
                     UART_Tx("*EVT:KEY USER1\r\n");
+                    if(g_scroll_active) { g_scroll_active = false; g_scroll_auto_clear = 0; g_scroll_wrap_count = 0; g_disp_dirty = true; }
                     if(g_state != STATE_NORMAL) g_edit_idle = g_tick_ms;
                 }
                 if(gpioPressed & 0x02) {  // USER2: weather display
@@ -1361,21 +1851,31 @@ int main(void) {
         }
 
         // --- Scroll advance timer (direction-aware) ---
-        if(g_scroll_active && g_scroll_len > 0) {
-            uint32_t interval = g_scroll_speed ? 200 : 400;
+        // Speed: 0=slow(500ms), 1=fast(250ms) per §7 (req1.txt)
+        if(g_scroll_active && g_scroll_len > 0 && g_scroll_len > 8) {
+            uint32_t interval = g_scroll_speed ? 250 : 500;
             if((g_tick_ms - g_scroll_next) >= interval) {
                 g_scroll_next = g_tick_ms;
                 if(!g_reverse) {
-                    // LEFT: forward through message
                     g_scroll_pos++;
-                    if(g_scroll_pos >= g_scroll_len) g_scroll_pos = 0;
+                    if(g_scroll_pos >= g_scroll_len) {
+                        g_scroll_pos = 0;
+                        g_scroll_wrap_count++;
+                    }
                 } else {
-                    // RIGHT: backward through message
-                    if(g_scroll_pos == 0) g_scroll_pos = (uint8_t)(g_scroll_len - 1);
-                    else g_scroll_pos--;
+                    if(g_scroll_pos == 0) {
+                        g_scroll_pos = (uint8_t)(g_scroll_len - 1);
+                        g_scroll_wrap_count++;
+                    } else {
+                        g_scroll_pos--;
+                    }
                 }
                 g_disp_dirty = true;
-                SendImmediateDisp();  // Push scroll update to PC mirror
+                SendImmediateDisp();
+                // Auto-return after one full cycle (FAQ Q7)
+                if(g_scroll_wrap_count >= 1) {
+                    g_scroll_auto_clear = g_tick_ms;
+                }
             }
         }
 
@@ -1409,8 +1909,8 @@ int main(void) {
                 BuzzerOff();
                 UART_Tx("*EVT:ALARM_OFF\r\n");
             } else if(g_beep_active && !g_night_mode) {
-                uint32_t phase = elapsed % 1000;
-                if(phase < 500)
+                uint32_t phase = elapsed % 400;
+                if(phase < 200)
                     PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, true);
                 else
                     PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
@@ -1418,37 +1918,75 @@ int main(void) {
         }
 
         // --- LEDs ---
+        // LED assignments per §11 (req1.txt):
+        //   LED0=heartbeat(1Hz), LED1=alarm enable/ringing, LED2=edit mode,
+        //   LED3=UART RX/TX, LED4=weather sunny, LED5=rain/snow(1Hz), LED6=hot>=30C, LED7=NTP sync
         {
             uint8_t mask = 0;
             // LED0: heartbeat always active (even in NIGHT mode)
             if((g_tick_ms % 1000) < 500) mask |= 0x01;
             // In NIGHT mode: only heartbeat LED
             if(!g_night_mode) {
-                if(g_alarm_enable) mask |= 0x02;                     // LED1: alarm enabled
-                if(g_alarm_ringing && ((g_tick_ms % 500) < 250)) mask |= 0x04; // LED2: ringing
-                if(g_state != STATE_NORMAL) mask |= 0x08;            // LED3: edit mode
-                if(g_led_rx_timer > 0) { g_led_rx_timer--; mask |= 0x10; }  // LED4: RX
-                if(g_led_tx_timer > 0) { g_led_tx_timer--; mask |= 0x20; }  // LED5: TX
-                if(g_wx_received)    mask |= 0x20;                   // LED5: weather received
-                if(g_reverse)        mask |= 0x40;                   // LED6: FORMAT
-                if(g_weather_type == 2 || g_weather_type == 3) mask |= 0x40; // LED6: rain/snow
-                if(g_scroll_speed == 1) mask |= 0x80;                // LED7: fast scroll
-                if(g_weather_temp > 30) mask |= 0x80;                // LED7: high temp (>30 C)
+                // LED1: alarm enabled (steady) or ringing (fast flash 200ms)
+                if(g_alarm_ringing && ((g_tick_ms % 400) < 200)) mask |= 0x02;
+                else if(g_alarm_enable && !g_alarm_ringing) mask |= 0x02;
+                // LED2: edit mode (steady)
+                if(g_state != STATE_NORMAL) mask |= 0x04;
+                // LED3: UART RX/TX (100ms flash)
+                if(g_led_rx_timer > 0) { g_led_rx_timer--; mask |= 0x08; }
+                if(g_led_tx_timer > 0) { g_led_tx_timer--; mask |= 0x08; }
+                // LED4: weather sunny (steady)
+                if(g_wx_received && g_weather_type == 0) mask |= 0x10;
+                // LED5: rain/snow (1Hz breathing)
+                if(g_wx_received && (g_weather_type == 3 || g_weather_type == 4)) {
+                    if((g_tick_ms % 1000) < 500) mask |= 0x20;
+                }
+                // LED6: high temp >= 30 C (steady)
+                if(g_wx_received && g_weather_temp >= 30) mask |= 0x40;
+                // LED7: NTP sync indicator
+                if(g_ntp_synced) mask |= 0x80;
             } else {
-                // Still decrement timers in NIGHT mode
-                if(g_led_rx_timer > 0) g_led_rx_timer--;
+                if(g_led_rx_timer > 0) g_led_rx_timer--; // 50 times flash
                 if(g_led_tx_timer > 0) g_led_tx_timer--;
             }
-            LED_Write(mask);
+            // LED override (takeover mode): use direct value, skip normal logic
+            if(g_led_override) {
+                LED_Write(g_led_override_val);
+            } else {
+                LED_Write(mask);
+            }
+        }
+
+        // --- Beep timer check ---
+        if(g_beep_end > 0 && g_tick_ms >= g_beep_end) {
+            BuzzerOff();
+            g_beep_end = 0;
+        }
+
+        // --- Scroll auto-return check ---
+        if(g_scroll_active && g_scroll_auto_clear > 0 && g_tick_ms >= g_scroll_auto_clear) {
+            g_scroll_active = false;
+            g_scroll_auto_clear = 0;
+            g_scroll_wrap_count = 0;
+            g_disp_dirty = true;
         }
 
         // --- Process UART command ---
         if(g_rx_ready) {
             uint32_t saved = IntMasterDisable();
-            strncpy(g_tx_buf, g_rx_buf, SERIAL_BUF_MAX);
+            bool overflow = g_rx_overflow;
+            if(!overflow) {
+                strncpy(g_tx_buf, g_rx_buf, SERIAL_BUF_MAX);
+            }
             g_rx_ready = false;
+            g_rx_overflow = false;
             if(!saved) IntMasterEnable();
-            ProcessCommand(g_tx_buf);
+
+            if(overflow) {
+                UART_Tx("ERROR LINE TOO LONG\r\n");
+            } else {
+                ProcessCommand(g_tx_buf);
+            }
             g_tx_cooldown = g_tick_ms + 150;
         }
 
@@ -1476,13 +2014,18 @@ int main(void) {
             // *EVT:LED heartbeat
             ledState = 0;
             if((g_tick_ms % 1000) < 500) ledState |= 0x01;
-            if(g_alarm_enable) ledState |= 0x02;
-            if(g_alarm_ringing && ((g_tick_ms % 500) < 250)) ledState |= 0x04;
-            if(g_state != STATE_NORMAL) ledState |= 0x08;
-            if(g_led_rx_timer > 0) ledState |= 0x10;
-            if(g_led_tx_timer > 0) ledState |= 0x20;
-            if(g_reverse) ledState |= 0x40;
-            if(g_scroll_speed == 1) ledState |= 0x80;
+            if(g_alarm_ringing && ((g_tick_ms % 400) < 200)) ledState |= 0x02;
+            else if(g_alarm_enable) ledState |= 0x02;
+            if(g_state != STATE_NORMAL) ledState |= 0x04;
+            if(g_led_rx_timer > 0) ledState |= 0x08;
+            if(g_led_tx_timer > 0) ledState |= 0x08;
+            if(g_wx_received && g_weather_type == 0) ledState |= 0x10;
+            if(g_wx_received && (g_weather_type == 3 || g_weather_type == 4)) {
+                if((g_tick_ms % 1000) < 500) ledState |= 0x20;
+            }
+            if(g_wx_received && g_weather_temp >= 30) ledState |= 0x40;
+            if(g_ntp_synced) ledState |= 0x80;
+            if(g_led_override) ledState = g_led_override_val;
             sprintf(evt, "*EVT:LED %02X\r\n", ledState);
             UART_Tx(evt);
         }

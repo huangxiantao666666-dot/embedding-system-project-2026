@@ -1,5 +1,5 @@
 """
-S800 Digital Twin — Constants, character map, LED colors, sunrise table.
+S800 Digital Twin — Constants, character map, LED colors.
 Must match Seg7Font[] in main.c exactly for correct 7-segment rendering.
 """
 
@@ -23,30 +23,22 @@ CHAR_MAP = {
     'Z': 0x59, '_': 0x00, ' ': 0x00,
 }
 
-# LED colors (in bright state)
+# LED colors (in bright state) — matches §11 (req1.txt):
+# LED0=heartbeat, LED1=alarm, LED2=edit, LED3=UART, LED4=sunny, LED5=rain/snow, LED6=hot, LED7=NTP
 LED_COLORS_BRIGHT = [
     QColor("#00FF00"),  # LED0: heartbeat green
-    QColor("#FF3030"),  # LED1: alarm enable red
-    QColor("#FF3030"),  # LED2: alarm ringing red (blinking)
-    QColor("#FFDD00"),  # LED3: edit mode yellow
-    QColor("#00DDFF"),  # LED4: UART RX cyan
-    QColor("#00DDFF"),  # LED5: UART TX cyan
-    QColor("#FF8800"),  # LED6: FORMAT RIGHT orange
-    QColor("#FF44FF"),  # LED7: fast scroll magenta
+    QColor("#FF3030"),  # LED1: alarm enable/ringing red
+    QColor("#FFDD00"),  # LED2: edit mode yellow
+    QColor("#00DDFF"),  # LED3: UART RX/TX cyan
+    QColor("#FFAA00"),  # LED4: weather sunny orange
+    QColor("#4488FF"),  # LED5: rain/snow blue (1Hz breathing)
+    QColor("#FF4444"),  # LED6: high temp red
+    QColor("#AA44FF"),  # LED7: NTP sync purple
 ]
 
 LED_LABELS = [
-    "HRT", "ALM", "RING", "EDIT", "RX", "TX", "FMT", "SPD"
+    "HRT", "ALM", "EDIT", "UART", "SUN", "RAIN", "HOT", "NTP"
 ]
-
-# Beijing sunrise/sunset times (approximate, by month) for auto day/night
-# Format: (sunrise_h, sunrise_m, sunset_h, sunset_m)
-BEIJING_SUN_TIMES = {
-    1: (7, 30, 17, 0), 2: (7, 0, 17, 45), 3: (6, 15, 18, 15),
-    4: (5, 30, 18, 45), 5: (4, 55, 19, 15), 6: (4, 45, 19, 45),
-    7: (5, 0, 19, 45), 8: (5, 25, 19, 15), 9: (5, 50, 18, 25),
-    10: (6, 20, 17, 30), 11: (6, 50, 16, 55), 12: (7, 20, 16, 50),
-}
 
 KEY_LABELS = [
     ("FUNC", "K1"), ("SHIFT", "K2"), ("ADD", "K3"), ("SAVE", "K4"),
