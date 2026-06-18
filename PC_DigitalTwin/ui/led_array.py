@@ -52,25 +52,24 @@ class LedArray(QWidget):
 
             bright = LED_COLORS_BRIGHT[i]
             if led_on:
-                color = bright
                 glow = QRadialGradient(cx, cy, r * 2.8)
-                glow.setColorAt(0, QColor(bright.red(), bright.green(), bright.blue(), 160))
-                glow.setColorAt(0.4, QColor(bright.red(), bright.green(), bright.blue(), 80))
-                glow.setColorAt(1, QColor(0, 0, 0, 0))
+                glow.setColorAt(0, QColor(bright.red(), bright.green(), bright.blue(), 200))
+                glow.setColorAt(0.4, QColor(bright.red(), bright.green(), bright.blue(), 120))
+                glow.setColorAt(1, QColor(245, 245, 245, 0))
                 painter.setBrush(glow)
             else:
-                color = QColor(bright.red() // 5, bright.green() // 5, bright.blue() // 5)
-                painter.setBrush(color)
+                # Uniform off-state: dark gray, clearly different from "on"
+                painter.setBrush(QColor("#B0B0B0"))
 
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(QPointF(cx, cy), r, r)
 
             # Inner highlight
             if led_on:
-                painter.setBrush(QColor(255, 255, 255, 100))
+                painter.setBrush(QColor(255, 255, 255, 160))
                 painter.drawEllipse(QPointF(cx - r*0.25, cy - r*0.25), r*0.4, r*0.4)
 
             # Label
-            painter.setPen(QColor("#CCCCCC"))
+            painter.setPen(QColor("#555"))
             painter.drawText(QRectF(cx - spacing/2 + 2, label_y, spacing - 4, h - label_y),
                              Qt.AlignHCenter | Qt.AlignTop, LED_LABELS[i])

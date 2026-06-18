@@ -12,9 +12,10 @@ Tabs:
 from PyQt5.QtWidgets import (
     QWidget, QTabWidget, QGroupBox, QVBoxLayout, QHBoxLayout,
     QGridLayout, QPushButton, QLabel, QLineEdit, QComboBox,
-    QCheckBox, QTextEdit, QFileDialog, QMessageBox
+    QCheckBox, QTextEdit, QFileDialog, QMessageBox, QScrollArea,
+    QSizePolicy
 )
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -25,6 +26,7 @@ class ControlPanel(QTabWidget):
     command_request = pyqtSignal(str)
     ntp_sync_requested = pyqtSignal(str)
     auto_dn_toggled = pyqtSignal(bool)
+    sun_query_requested = pyqtSignal()
     voice_test_requested = pyqtSignal()
     weather_requested = pyqtSignal()
 
@@ -32,9 +34,9 @@ class ControlPanel(QTabWidget):
         super().__init__(parent)
         self._stats_logger = stats_logger
         self.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #444; background-color: #1a1a2e; }"
-            "QTabBar::tab { padding: 6px 12px; background: #222240; color: #aaa; }"
-            "QTabBar::tab:selected { background: #333370; color: #fff; }"
+            "QTabWidget::pane { border: 1px solid #CCC; background-color: #F5F5F5; }"
+            "QTabBar::tab { padding: 6px 12px; background: #DDD; color: #555; }"
+            "QTabBar::tab:selected { background: #0078D7; color: #FFF; }"
         )
         self._setup_time_tab()
         self._setup_display_tab()
@@ -45,7 +47,7 @@ class ControlPanel(QTabWidget):
     def _make_group(self, title, layout=None):
         group = QGroupBox(title)
         group.setStyleSheet(
-            "QGroupBox { font-weight: bold; color: #bbc; border: 1px solid #555;"
+            "QGroupBox { font-weight: bold; color: #555; border: 1px solid #CCC;"
             "  border-radius: 4px; margin-top: 12px; padding: 20px 8px 8px 8px; }"
             "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
         )
@@ -59,7 +61,7 @@ class ControlPanel(QTabWidget):
         inp.setMaximumWidth(width)
         inp.setMinimumHeight(26)
         inp.setStyleSheet(
-            "QLineEdit { background: #222; color: #ff0; border: 1px solid #555;"
+            "QLineEdit { background: #FFF; color: #333; border: 1px solid #BBB;"
             "  padding: 4px 8px; font-family: Consolas; font-size: 10pt; }"
         )
         return inp
@@ -70,10 +72,10 @@ class ControlPanel(QTabWidget):
             btn.setToolTip(tooltip)
         btn.setMinimumHeight(26)
         btn.setStyleSheet(
-            "QPushButton { background-color: #2a2a55; color: #ddd;"
-            "  border: 1px solid #555; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a3a77; }"
-            "QPushButton:pressed { background-color: #4a4a99; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
+            "QPushButton:pressed { background-color: #CCC; }"
         )
         if cmd:
             full_cmd = cmd if cmd.endswith('\r\n') else cmd + '\r\n'
@@ -94,7 +96,7 @@ class ControlPanel(QTabWidget):
         date_layout.setSpacing(4)
 
         date_combo = QComboBox()
-        date_combo.setStyleSheet("QComboBox { background: #222; color: #ddd; }")
+        date_combo.setStyleSheet("QComboBox { background: #FFF; color: #333; border: 1px solid #BBB; }")
         date_combos = [
             ("Full: YEAR MONTH DATE 2026 06 01",
              "*SET:DATE YEAR MONTH DATE 2026 06 01"),
@@ -113,9 +115,9 @@ class ControlPanel(QTabWidget):
         send_date_preset = QPushButton("Send Preset")
         send_date_preset.setMinimumHeight(26)
         send_date_preset.setStyleSheet(
-            "QPushButton { background-color: #2a2a55; color: #ddd;"
-            "  border: 1px solid #555; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a3a77; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
         send_date_preset.clicked.connect(
             lambda: self.command_request.emit(date_combo.currentData() + '\r\n'))
@@ -135,9 +137,9 @@ class ControlPanel(QTabWidget):
         send_custom_date = QPushButton("Send Custom")
         send_custom_date.setMinimumHeight(26)
         send_custom_date.setStyleSheet(
-            "QPushButton { background-color: #2a5a2a; color: #ddd;"
-            "  border: 1px solid #585; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a7a3a; }"
+            "QPushButton { background-color: #D4EDDA; color: #155724;"
+            "  border: 1px solid #28A745; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #C3E6CB; }"
         )
         send_custom_date.clicked.connect(self._send_custom_date)
         date_man_layout.addWidget(send_custom_date)
@@ -150,7 +152,7 @@ class ControlPanel(QTabWidget):
         time_layout = QVBoxLayout()
         time_layout.setSpacing(4)
         time_combo = QComboBox()
-        time_combo.setStyleSheet("QComboBox { background: #222; color: #ddd; }")
+        time_combo.setStyleSheet("QComboBox { background: #FFF; color: #333; border: 1px solid #BBB; }")
         time_combos = [
             ("Full: HOUR MIN SEC 12 30 45",
              "*SET:TIME HOUR MIN SEC 12 30 45"),
@@ -167,9 +169,9 @@ class ControlPanel(QTabWidget):
         send_time_preset = QPushButton("Send Preset")
         send_time_preset.setMinimumHeight(26)
         send_time_preset.setStyleSheet(
-            "QPushButton { background-color: #2a2a55; color: #ddd;"
-            "  border: 1px solid #555; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a3a77; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
         send_time_preset.clicked.connect(
             lambda: self.command_request.emit(time_combo.currentData() + '\r\n'))
@@ -189,9 +191,9 @@ class ControlPanel(QTabWidget):
         send_custom_time = QPushButton("Send Custom")
         send_custom_time.setMinimumHeight(26)
         send_custom_time.setStyleSheet(
-            "QPushButton { background-color: #2a5a2a; color: #ddd;"
-            "  border: 1px solid #585; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a7a3a; }"
+            "QPushButton { background-color: #D4EDDA; color: #155724;"
+            "  border: 1px solid #28A745; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #C3E6CB; }"
         )
         send_custom_time.clicked.connect(self._send_custom_time)
         time_man_layout.addWidget(send_custom_time)
@@ -204,7 +206,7 @@ class ControlPanel(QTabWidget):
         alarm_layout = QVBoxLayout()
         alarm_layout.setSpacing(4)
         alarm_combo = QComboBox()
-        alarm_combo.setStyleSheet("QComboBox { background: #222; color: #ddd; }")
+        alarm_combo.setStyleSheet("QComboBox { background: #FFF; color: #333; border: 1px solid #BBB; }")
         alarm_combos = [
             ("Full: HOUR MIN SEC 07 00 00",
              "*SET:ALARM HOUR MIN SEC 07 00 00"),
@@ -219,9 +221,9 @@ class ControlPanel(QTabWidget):
         send_alarm_preset = QPushButton("Send Preset")
         send_alarm_preset.setMinimumHeight(26)
         send_alarm_preset.setStyleSheet(
-            "QPushButton { background-color: #2a2a55; color: #ddd;"
-            "  border: 1px solid #555; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a3a77; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
         send_alarm_preset.clicked.connect(
             lambda: self.command_request.emit(alarm_combo.currentData() + '\r\n'))
@@ -241,9 +243,9 @@ class ControlPanel(QTabWidget):
         send_custom_alarm = QPushButton("Send Custom")
         send_custom_alarm.setMinimumHeight(26)
         send_custom_alarm.setStyleSheet(
-            "QPushButton { background-color: #2a5a2a; color: #ddd;"
-            "  border: 1px solid #585; border-radius: 3px; padding: 5px 14px; }"
-            "QPushButton:hover { background-color: #3a7a3a; }"
+            "QPushButton { background-color: #D4EDDA; color: #155724;"
+            "  border: 1px solid #28A745; border-radius: 3px; padding: 5px 14px; }"
+            "QPushButton:hover { background-color: #C3E6CB; }"
         )
         send_custom_alarm.clicked.connect(self._send_custom_alarm)
         alarm_man_layout.addWidget(send_custom_alarm)
@@ -307,15 +309,15 @@ class ControlPanel(QTabWidget):
         self._msg_input = QLineEdit()
         self._msg_input.setPlaceholderText("Enter scroll message text...")
         self._msg_input.setStyleSheet(
-            "QLineEdit { background: #222; color: #ddd; border: 1px solid #555; padding: 4px; }"
+            "QLineEdit { background: #FFF; color: #333; border: 1px solid #BBB; padding: 4px; }"
         )
         self._msg_input.returnPressed.connect(self._send_msg)
         msg_layout.addWidget(self._msg_input)
         msg_send = QPushButton("Send MSG")
         msg_send.setStyleSheet(
-            "QPushButton { background-color: #2a2a55; color: #ddd;"
-            "  border: 1px solid #555; border-radius: 3px; padding: 4px 12px; }"
-            "QPushButton:hover { background-color: #3a3a77; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 4px 12px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
         msg_send.clicked.connect(self._send_msg)
         msg_layout.addWidget(msg_send)
@@ -350,7 +352,7 @@ class ControlPanel(QTabWidget):
         ntp_row = QHBoxLayout()
         ntp_row.addWidget(QLabel("NTP Server:"))
         self._ntp_combo = QComboBox()
-        self._ntp_combo.setStyleSheet("QComboBox { background: #222; color: #ddd; }")
+        self._ntp_combo.setStyleSheet("QComboBox { background: #FFF; color: #333; border: 1px solid #BBB; }")
         self._ntp_combo.addItems(["ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org",
                                    "time.windows.com", "time.apple.com"])
         ntp_row.addWidget(self._ntp_combo)
@@ -358,9 +360,9 @@ class ControlPanel(QTabWidget):
         ntp_btn = QPushButton("Sync NTP Time")
         ntp_btn.setMinimumHeight(30)
         ntp_btn.setStyleSheet(
-            "QPushButton { background-color: #2a5a5a; color: #ddd; font-weight: bold;"
-            "  border: 1px solid #5aa; border-radius: 3px; padding: 6px 16px; }"
-            "QPushButton:hover { background-color: #3a7a7a; }"
+            "QPushButton { background-color: #D1ECF1; color: #0C5460; font-weight: bold;"
+            "  border: 1px solid #17A2B8; border-radius: 3px; padding: 6px 16px; }"
+            "QPushButton:hover { background-color: #BEE5EB; }"
         )
         ntp_btn.clicked.connect(
             lambda: self.ntp_sync_requested.emit(self._ntp_combo.currentText()))
@@ -368,7 +370,7 @@ class ControlPanel(QTabWidget):
         ntp_info = QLabel(
             "Click to sync board time from NTP server.\n"
             "USER1 button on board also triggers NTP sync.")
-        ntp_info.setStyleSheet("color: #888; font-size: 8pt;")
+        ntp_info.setStyleSheet("color: #666; font-size: 8pt;")
         ntp_layout.addWidget(ntp_info)
         layout.addWidget(self._make_group("NTP Network Time Sync (E1)", ntp_layout))
 
@@ -377,9 +379,9 @@ class ControlPanel(QTabWidget):
         test_voice_btn = QPushButton("Test Voice")
         test_voice_btn.setMinimumHeight(28)
         test_voice_btn.setStyleSheet(
-            "QPushButton { background-color: #444466; color: #ddd;"
-            "  border: 1px solid #668; border-radius: 3px; padding: 4px 14px; }"
-            "QPushButton:hover { background-color: #555588; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 4px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
         test_voice_btn.clicked.connect(lambda: self.voice_test_requested.emit())
         voice_test_layout.addWidget(test_voice_btn)
@@ -389,6 +391,7 @@ class ControlPanel(QTabWidget):
         # Auto Day/Night (E3)
         auto_dn_layout = QVBoxLayout()
         self._auto_dn_cb = QCheckBox("Enable Auto Day/Night Mode")
+        self._auto_dn_cb.setChecked(True)
         self._auto_dn_cb.setStyleSheet(
             "QCheckBox { color: #ddd; font-weight: bold; spacing: 8px; }"
             "QCheckBox::indicator { width: 18px; height: 18px; }"
@@ -396,12 +399,26 @@ class ControlPanel(QTabWidget):
         self._auto_dn_cb.stateChanged.connect(
             lambda state: self.auto_dn_toggled.emit(state == Qt.Checked))
         auto_dn_layout.addWidget(self._auto_dn_cb)
+
+        # Sun times display
+        self._sun_times_label = QLabel("Sunrise: --:--  Sunset: --:--  [calculating...]")
+        self._sun_times_label.setStyleSheet(
+            "color: #FFAA33; font-weight: bold; font-size: 10pt; padding: 2px 0;")
+        auto_dn_layout.addWidget(self._sun_times_label)
+
+        # Online query button
+        sun_online_btn = QPushButton("Query Online (sunrise-sunset.org)")
+        sun_online_btn.setStyleSheet(
+            "QPushButton { background: #0078D7; color: #FFF; padding: 4px 12px;"
+            "  border: 1px solid #005A9E; border-radius: 3px; font-weight: bold; }"
+            "QPushButton:hover { background: #106EBE; }")
+        sun_online_btn.clicked.connect(self.sun_query_requested.emit)
+        auto_dn_layout.addWidget(sun_online_btn)
+
         auto_dn_info = QLabel(
-            "Auto-switches DAY/NIGHT based on Beijing sunrise/sunset times.\n"
-            "DAY: full 8-digit display + all LEDs\n"
-            "NIGHT: HH.MM only + heartbeat LED only"
+            "Offline: astral (Beijing lat/lon).  Online: sunrise-sunset.org API."
         )
-        auto_dn_info.setStyleSheet("color: #888; font-size: 8pt;")
+        auto_dn_info.setStyleSheet("color: #666; font-size: 8pt;")
         auto_dn_layout.addWidget(auto_dn_info)
         layout.addWidget(self._make_group("Auto Day/Night (E3)", auto_dn_layout))
 
@@ -410,9 +427,9 @@ class ControlPanel(QTabWidget):
         weather_btn = QPushButton("Fetch Weather (wttr.in)")
         weather_btn.setMinimumHeight(30)
         weather_btn.setStyleSheet(
-            "QPushButton { background-color: #3a5a3a; color: #ddd; font-weight: bold;"
-            "  border: 1px solid #5a5; border-radius: 3px; padding: 6px 16px; }"
-            "QPushButton:hover { background-color: #4a7a4a; }"
+            "QPushButton { background-color: #D4EDDA; color: #155724; font-weight: bold;"
+            "  border: 1px solid #28A745; border-radius: 3px; padding: 6px 16px; }"
+            "QPushButton:hover { background-color: #C3E6CB; }"
         )
         weather_btn.clicked.connect(lambda: self.weather_requested.emit())
         weather_layout.addWidget(weather_btn)
@@ -421,7 +438,7 @@ class ControlPanel(QTabWidget):
             "Board LED5=weather rcvd, LED6=rain/snow, LED7=high temp (>30C).\n"
             "Press USER2 on board to briefly display weather on digital tube."
         )
-        weather_info.setStyleSheet("color: #888; font-size: 8pt;")
+        weather_info.setStyleSheet("color: #666; font-size: 8pt;")
         weather_layout.addWidget(weather_info)
         layout.addWidget(self._make_group("Weather Fetch (E2)", weather_layout))
 
@@ -456,7 +473,7 @@ class ControlPanel(QTabWidget):
         abbrev_input = QLineEdit()
         abbrev_input.setPlaceholderText("e.g., *SET:FOR L  or  *SET:DIS O")
         abbrev_input.setStyleSheet(
-            "QLineEdit { background: #222; color: #ddd; border: 1px solid #555; padding: 4px; }"
+            "QLineEdit { background: #FFF; color: #333; border: 1px solid #BBB; padding: 4px; }"
         )
         abbrev_input.returnPressed.connect(
             lambda: self.command_request.emit(abbrev_input.text() + '\r\n')
@@ -488,7 +505,7 @@ class ControlPanel(QTabWidget):
         self.addTab(tab, "Abbrev")
 
     # =========================================================================
-    # Stats Tab (E4)
+    # Stats Tab (§28)
     # =========================================================================
 
     def _setup_stats_tab(self):
@@ -500,96 +517,241 @@ class ControlPanel(QTabWidget):
         refresh_btn = QPushButton("Refresh Statistics")
         refresh_btn.setMinimumHeight(28)
         refresh_btn.setStyleSheet(
-            "QPushButton { background-color: #444466; color: #ddd;"
-            "  border: 1px solid #668; border-radius: 3px; padding: 4px 14px; }"
-            "QPushButton:hover { background-color: #555588; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #BBB; border-radius: 3px; padding: 4px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
 
         export_btn = QPushButton("Export CSV")
         export_btn.setMinimumHeight(28)
         export_btn.setStyleSheet(
-            "QPushButton { background-color: #445544; color: #ddd;"
-            "  border: 1px solid #585; border-radius: 3px; padding: 4px 14px; }"
-            "QPushButton:hover { background-color: #557755; }"
+            "QPushButton { background-color: #E8E8E8; color: #333;"
+            "  border: 1px solid #28A745; border-radius: 3px; padding: 4px 14px; }"
+            "QPushButton:hover { background-color: #DDD; }"
         )
 
-        self._stats_info = QLabel("No data yet — connect board to collect events.")
-        self._stats_info.setStyleSheet("color: #aaa; font-size: 9pt; padding: 4px;")
+        self._stats_info = QLabel("Loading statistics...")
+        self._stats_info.setStyleSheet(
+            "color: #444; font-size: 8pt; padding: 2px 4px;"
+            " background: #FAFAFA; border: 1px solid #EEE; border-radius: 2px;"
+        )
+
+        clear_btn = QPushButton("Clear Data")
+        clear_btn.setMinimumHeight(28)
+        clear_btn.setStyleSheet(
+            "QPushButton { background-color: #FFF0F0; color: #CC4444;"
+            "  border: 1px solid #CC4444; border-radius: 3px; padding: 4px 14px; }"
+            "QPushButton:hover { background-color: #FFE0E0; }"
+        )
+        clear_btn.clicked.connect(self._clear_stats)
 
         refresh_layout.addWidget(refresh_btn)
         refresh_layout.addWidget(export_btn)
+        refresh_layout.addWidget(clear_btn)
         refresh_layout.addStretch()
         layout.addLayout(refresh_layout)
         layout.addWidget(self._stats_info)
 
-        # Chart: alarm distribution by hour
-        self._stats_figure = Figure(figsize=(5, 3.2), dpi=80)
-        self._stats_figure.set_facecolor('#1a1a2e')
-        self._stats_canvas = FigureCanvasQTAgg(self._stats_figure)
-        self._stats_canvas.setMinimumHeight(260)
-        layout.addWidget(self._stats_canvas)
+        # Chart 1: Alarm distribution by hour
+        self._fig_alarm = Figure(figsize=(5.5, 2.4), dpi=100)
+        self._fig_alarm.set_facecolor('#FFFFFF')
+        self._canvas_alarm = FigureCanvasQTAgg(self._fig_alarm)
+        self._canvas_alarm.setMinimumSize(300, 120)
+        self._canvas_alarm.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self._canvas_alarm, stretch=3)
+
+        # Chart 2: NTP delta (round-trip time)
+        self._fig_ntp = Figure(figsize=(5.5, 2.0), dpi=100)
+        self._fig_ntp.set_facecolor('#FFFFFF')
+        self._canvas_ntp = FigureCanvasQTAgg(self._fig_ntp)
+        self._canvas_ntp.setMinimumSize(300, 100)
+        self._canvas_ntp.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self._canvas_ntp, stretch=2)
+
+        # Chart 3: Key press heatmap (horizontal bar)
+        self._fig_key = Figure(figsize=(5.5, 1.8), dpi=100)
+        self._fig_key.set_facecolor('#FFFFFF')
+        self._canvas_key = FigureCanvasQTAgg(self._fig_key)
+        self._canvas_key.setMinimumSize(300, 100)
+        self._canvas_key.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self._canvas_key, stretch=2)
 
         # Event log table
         self._stats_table = QTextEdit()
         self._stats_table.setReadOnly(True)
-        self._stats_table.setMinimumHeight(150)
+        self._stats_table.setMinimumHeight(60)
+        self._stats_table.setMaximumHeight(120)
         self._stats_table.setStyleSheet(
-            "QTextEdit { background: #111122; color: #bbc; font-size: 8pt;"
-            "  font-family: 'Consolas', 'Courier New', monospace; border: 1px solid #444; }"
+            "QTextEdit { background: #FFF; color: #333; font-size: 8pt;"
+            "  font-family: 'Consolas', 'Courier New', monospace; border: 1px solid #CCC; }"
         )
         layout.addWidget(self._stats_table)
 
         refresh_btn.clicked.connect(self._refresh_stats)
         export_btn.clicked.connect(self._export_stats)
 
-        self.addTab(tab, "Stats (E4)")
+        self.addTab(tab, "Stats (§28)")
+
+        # Defer initial draw until widget is laid out
+        QTimer.singleShot(800, self._refresh_stats)
+        # Auto-refresh every 5s while tab is visible
+        self._stats_timer = QTimer()
+        self._stats_timer.timeout.connect(self._stats_auto_refresh)
+        self._stats_timer.start(5000)
+        # Refresh on tab switch
+        self.currentChanged.connect(self._on_stats_tab_switch)
+
+        # Show placeholder immediately so tab isn't blank
+        self._draw_empty_placeholders()
+
+    def _on_stats_tab_switch(self, idx):
+        if self.tabText(idx).startswith("Stats"):
+            QTimer.singleShot(100, self._refresh_stats)
+
+    def _stats_auto_refresh(self):
+        if self.currentIndex() >= 0 and self.tabText(self.currentIndex()).startswith("Stats"):
+            self._refresh_stats()
+
+    def _clear_stats(self):
+        if self._stats_logger is None:
+            return
+        reply = QMessageBox.question(
+            self, "Clear Data",
+            "Delete all statistics data?\nThis cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self._stats_logger.clear()
+            self._refresh_stats()
+
+    @staticmethod
+    def _axes_style(ax, title, xlabel, ylabel):
+        ax.set_facecolor('#F8F8F8')
+        ax.tick_params(colors='#666', labelsize=9)
+        ax.spines['bottom'].set_color('#CCC')
+        ax.spines['left'].set_color('#CCC')
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        ax.set_title(title, color='#333', fontsize=12, fontweight='bold')
+        ax.set_xlabel(xlabel, color='#666', fontsize=10)
+        ax.set_ylabel(ylabel, color='#666', fontsize=10)
+
+    def _draw_empty_placeholders(self):
+        """Show placeholder axes on all three charts immediately (before DB query)."""
+        for fig, title, xlabel, ylabel, msg in [
+            (self._fig_alarm, "Alarm Distribution by Hour", "Hour", "Count",
+             "Loading..."),
+            (self._fig_ntp, "NTP Sync Round-Trip Time", "Sync #", "Delta (ms)",
+             "Loading..."),
+            (self._fig_key, "Key Press Distribution", "Count", "",
+             "Loading..."),
+        ]:
+            fig.clear()
+            ax = fig.add_subplot(111)
+            self._axes_style(ax, title, xlabel, ylabel)
+            ax.text(0.5, 0.5, msg, transform=ax.transAxes,
+                    ha='center', va='center', color='#999', fontsize=10)
+            fig.tight_layout()
+            fig.canvas.draw()
+
+    def _draw_empty_chart(self, fig, title, xlabel, ylabel, msg):
+        """Draw a chart with axes and a 'no data' placeholder message."""
+        fig.clear()
+        ax = fig.add_subplot(111)
+        self._axes_style(ax, title, xlabel, ylabel)
+        ax.text(0.5, 0.5, msg, transform=ax.transAxes,
+                ha='center', va='center', color='#999', fontsize=10)
+        fig.tight_layout()
+        fig.canvas.draw()
+
+    def update_sun_times(self, sr_h, sr_m, ss_h, ss_m, online, date_tuple=None):
+        src = "online" if online else "astral"
+        date_str = ""
+        if date_tuple:
+            yr, mo, dy = date_tuple
+            date_str = f"  (for {yr}-{mo:02d}-{dy:02d})"
+        text = (f"Sunrise: {sr_h:02d}:{sr_m:02d}  Sunset: {ss_h:02d}:{ss_m:02d}"
+                f"  [{src}]{date_str}")
+        self._sun_times_label.setText(text)
+        if online:
+            self._sun_times_label.setStyleSheet(
+                "color: #66FF66; font-weight: bold; font-size: 10pt; padding: 2px 0;")
+        else:
+            self._sun_times_label.setStyleSheet(
+                "color: #FFAA33; font-weight: bold; font-size: 10pt; padding: 2px 0;")
 
     def _refresh_stats(self):
         if self._stats_logger is None:
             return
         counts = self._stats_logger.get_counts()
-        alarm_hours = self._stats_logger.get_alarm_hours()
         total = sum(counts.values())
-        if total == 0:
-            self._stats_info.setText("No events logged yet.")
-            self._stats_figure.clear()
-            self._stats_canvas.draw()
-            self._stats_table.clear()
-            return
 
         self._stats_info.setText(
             f"Total events: {total}  |  " +
             "  ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+            if total else "No events yet — connect board and press keys"
         )
 
-        self._stats_figure.clear()
-        ax = self._stats_figure.add_subplot(111)
-        ax.set_facecolor('#1a1a2e')
-        ax.tick_params(colors='#aaa', labelsize=8)
-        ax.spines['bottom'].set_color('#444')
-        ax.spines['left'].set_color('#444')
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        ax.set_title("Alarm Distribution by Hour", color='#ddd', fontsize=10)
-        ax.set_xlabel("Hour", color='#aaa', fontsize=8)
-        ax.set_ylabel("Count", color='#aaa', fontsize=8)
-
+        # --- Chart 1: Alarm distribution by hour ---
+        self._fig_alarm.clear()
+        alarm_hours = self._stats_logger.get_alarm_hours()
+        ax1 = self._fig_alarm.add_subplot(111)
+        self._axes_style(ax1, "Alarm Distribution by Hour", "Hour", "Count")
         if alarm_hours:
             hours = [h for h, _ in alarm_hours]
             values = [v for _, v in alarm_hours]
-            bars = ax.bar(hours, values, color='#CC4444', alpha=0.8, width=0.8)
-            ax.set_xticks(range(0, 24))
-            ax.set_xticklabels([f"{h:02d}" for h in range(0, 24)], fontsize=6)
-            for bar, val in zip(bars, values):
+            ax1.bar(hours, values, color='#CC4444', alpha=0.8, width=0.8)
+            ax1.set_xticks(range(0, 24))
+            ax1.set_xticklabels([f"{h:02d}" for h in range(0, 24)], fontsize=8)
+            for bar, val in zip(ax1.patches, values):
                 if val > 0:
-                    ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.1,
-                            str(val), ha='center', va='bottom', color='#ccc', fontsize=7)
+                    ax1.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.1,
+                             str(val), ha='center', va='bottom', color='#333', fontsize=9)
         else:
-            ax.text(0.5, 0.5, "No alarm data yet",
-                    transform=ax.transAxes, ha='center', va='center', color='#666')
+            ax1.text(0.5, 0.5, "No alarm data yet\nTrigger an alarm to collect data",
+                     transform=ax1.transAxes, ha='center', va='center', color='#999', fontsize=9)
+        self._fig_alarm.tight_layout()
+        self._canvas_alarm.draw_idle()
 
-        self._stats_figure.tight_layout()
-        self._stats_canvas.draw()
+        # --- Chart 2: NTP delta (scatter + line) ---
+        self._fig_ntp.clear()
+        ntp_deltas = self._stats_logger.get_ntp_deltas()
+        ax2 = self._fig_ntp.add_subplot(111)
+        self._axes_style(ax2, "NTP Sync Round-Trip Time", "Sync #", "Delta (ms)")
+        if ntp_deltas:
+            xs = list(range(1, len(ntp_deltas) + 1))
+            ys = [d for _, _, d in ntp_deltas]
+            labels = [cat for _, cat, _ in ntp_deltas]
+            ax2.plot(xs, ys, 'o-', color='#17A2B8', markersize=6, linewidth=1.5)
+            for i, (x, y, lbl) in enumerate(zip(xs, ys, labels)):
+                ax2.annotate(lbl, (x, y), textcoords="offset points",
+                             xytext=(0, 8), ha='center', fontsize=8, color='#666')
+        else:
+            ax2.text(0.5, 0.5, "No NTP sync data yet\nRun a sync to collect data",
+                     transform=ax2.transAxes, ha='center', va='center', color='#999', fontsize=9)
+        self._fig_ntp.tight_layout()
+        self._canvas_ntp.draw_idle()
+
+        # --- Chart 3: Key press bar chart ---
+        self._fig_key.clear()
+        key_counts = self._stats_logger.get_key_counts()
+        ax3 = self._fig_key.add_subplot(111)
+        self._axes_style(ax3, "Key Press Distribution", "Count", "")
+        if key_counts:
+            names = [k for k, _ in key_counts]
+            vals = [v for _, v in key_counts]
+            colors = ['#FF6B6B' if n.startswith('USER') else '#4ECDC4' for n in names]
+            ax3.barh(names, vals, color=colors, alpha=0.85, height=0.6)
+            for bar, val in zip(ax3.patches, vals):
+                ax3.text(bar.get_width() + 0.1, bar.get_y() + bar.get_height()/2,
+                         str(val), va='center', color='#333', fontsize=10)
+        else:
+            ax3.text(0.5, 0.5, "No key press data yet\nPress keys on board or panel",
+                     transform=ax3.transAxes, ha='center', va='center', color='#999', fontsize=9)
+        self._fig_key.tight_layout()
+        self._canvas_key.draw_idle()
 
         # Recent events log
         recent = self._stats_logger.get_recent(50)
