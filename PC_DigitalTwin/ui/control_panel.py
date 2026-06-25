@@ -416,7 +416,7 @@ class ControlPanel(QTabWidget):
         auto_dn_layout.addWidget(sun_online_btn)
 
         auto_dn_info = QLabel(
-            "Offline: astral (Beijing lat/lon).  Online: sunrise-sunset.org API."
+            "Offline: astral (Shanghai lat/lon).  Online: sunrise-sunset.org API."
         )
         auto_dn_info.setStyleSheet("color: #666; font-size: 8pt;")
         auto_dn_layout.addWidget(auto_dn_info)
@@ -434,7 +434,7 @@ class ControlPanel(QTabWidget):
         weather_btn.clicked.connect(lambda: self.weather_requested.emit())
         weather_layout.addWidget(weather_btn)
         weather_info = QLabel(
-            "Fetches live weather from wttr.in (Beijing) and sends to board.\n"
+            "Fetches live weather from wttr.in (Shanghai) and sends to board.\n"
             "Board LED5=weather rcvd, LED6=rain/snow, LED7=high temp (>30C).\n"
             "Press USER2 on board to briefly display weather on digital tube."
         )

@@ -27,7 +27,16 @@ class ProtocolParser:
                 result['category'] = 'DISP'
                 parts = rest[5:].strip().split()
                 if len(parts) >= 2:
-                    result['data'] = {'chars': parts[0][:8], 'dp_hex': parts[1][:2]}
+                    data = {'chars': parts[0][:8], 'dp_hex': parts[1][:2]}
+                    # Extended format: *EVT:DISP <chars> <dp> <hour> <min> <sec>
+                    if len(parts) >= 5:
+                        try:
+                            data['hour'] = int(parts[2])
+                            data['minute'] = int(parts[3])
+                            data['second'] = int(parts[4])
+                        except ValueError:
+                            pass
+                    result['data'] = data
                 elif len(parts) == 1:
                     result['data'] = {'chars': parts[0][:8], 'dp_hex': '00'}
 

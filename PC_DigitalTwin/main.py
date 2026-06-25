@@ -6,6 +6,25 @@ Python + PyQt5 + pyserial
 Entry point: run this file to launch the PC application.
 """
 
+# =============================================================================
+#   ██╗  ██╗██╗   ██╗ █████╗ ███╗   ██╗ ██████╗
+#   ██║  ██║██║   ██║██╔══██╗████╗  ██║██╔════╝
+#   ███████║██║   ██║███████║██╔██╗ ██║██║  ███╗
+#   ██╔══██║██║   ██║██╔══██║██║╚██╗██║██║   ██║
+#   ██║  ██║╚██████╔╝██║  ██║██║ ╚████║╚██████╔╝
+#   ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝
+#
+#   ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+#   ┃  X I A N T A O   D I G I T A L   T W I N    ┃
+#   ┃                                              ┃
+#   ┃  Huang Xiantao  ·  黄贤涛                    ┃
+#   ┃  Copyright (c) 2026  All Rights Reserved      ┃
+#   ┃  Licensed under the MIT License               ┃
+#   ┃                                              ┃
+#   ┃  "Stay hungry, stay foolish." — Steve Jobs    ┃
+#   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+# =============================================================================
+
 import sys
 import time
 from datetime import datetime, timezone, timedelta, date
@@ -30,16 +49,44 @@ from core.protocol import ProtocolParser
 from core.serial_worker import SerialWorker
 from core.voice_engine import VoiceEngine
 from core.stats_logger import StatsLogger
+from core.agent import S800Agent
 from ui.mirror_panel import MirrorPanel
 from ui.control_panel import ControlPanel
 from ui.log_widget import LogWidget
+from ui.agent_panel import AgentPanel
+
+
+class _NtpThread(QThread):
+    """Resolve NTP time from a list of servers. Returns first successful response."""
+    result_ready = pyqtSignal(object)
+
+    def __init__(self, servers, parent=None):
+        super().__init__(parent)
+        self._servers = servers
+
+    def run(self):
+        last_err = "unknown"
+        for srv in self._servers:
+            try:
+                client = ntplib.NTPClient()
+                response = client.request(srv, version=3, timeout=1.5)
+                dt = datetime.fromtimestamp(response.tx_time, tz=timezone.utc) + timedelta(hours=8)
+                self.result_ready.emit((True, srv, dt, None))
+                return
+            except Exception as e:
+                last_err = str(e)
+                continue
+        self.result_ready.emit((False, self._servers[0], None, last_err))
 
 
 class MainWindow(QMainWindow):
     """Main application window."""
 
+    _ntp_requested = pyqtSignal(str)  # bounce NTP requests to main thread
+
     def __init__(self):
         super().__init__()
+        self._ntp_requested.connect(self._ntp_sync)
         self.setWindowTitle(APP_TITLE)
         self.setMinimumSize(1150, 720)
         self.resize(1200, 780)
@@ -76,6 +123,7 @@ class MainWindow(QMainWindow):
 
         # NTP dedup: prevent concurrent syncs
         self._ntp_in_progress = False
+        self._ntp_thread = None
 
         # Weather fetch dedup
         self._wx_in_progress = False
@@ -90,6 +138,17 @@ class MainWindow(QMainWindow):
 
         # Statistics logger (E4)
         self._stats_logger = StatsLogger()
+
+        # AI Agent (LangGraph + DeepSeek)
+        self._agent = None
+        try:
+            self._agent = S800Agent(
+                send_command=self._send_command,
+                trigger_ntp=self._ntp_sync,
+                trigger_weather=self._weather_fetch,
+            )
+        except Exception as e:
+            self._safe_log(f"Agent init failed: {e}")
 
         # --- Toolbar ---
         self._build_toolbar()
@@ -124,6 +183,17 @@ class MainWindow(QMainWindow):
             "QDockWidget::title { background-color: #E0E0E0; padding: 4px; }"
         )
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+
+        # --- Agent Chat Dock ---
+        self._agent_panel = AgentPanel(self._agent)
+        agent_dock = QDockWidget("AI Agent Chat", self)
+        agent_dock.setWidget(self._agent_panel)
+        agent_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        agent_dock.setStyleSheet(
+            "QDockWidget { color: #444; }"
+            "QDockWidget::title { background-color: #E0E0E0; padding: 4px; }"
+        )
+        self.addDockWidget(Qt.RightDockWidgetArea, agent_dock)
 
         # --- Status Bar ---
         self._status_conn = QLabel("Disconnected")
@@ -285,7 +355,7 @@ class MainWindow(QMainWindow):
                 "  padding: 3px 16px; border: 1px solid #BD2130; border-radius: 3px; }"
                 "QPushButton:hover { background: #C82333; }"
             )
-            QTimer.singleShot(400, self._sync_on_connect)
+            QTimer.singleShot(100, self._sync_on_connect)
         else:
             self._stats_logger.log("connection", "disconnect", port)
             self._status_conn.setStyleSheet("color: #CC3333; font-weight: bold; padding: 0 10px;")
@@ -361,19 +431,18 @@ class MainWindow(QMainWindow):
                     if int(time.time() * 1000) - self._last_edit_key_ms > 10000:
                         self._board_editing = False
                         self._last_edit_key_ms = 0
-                # Skip auto D/N and voice chime during board edit mode
+                # Auto D/N: use the board's real time (g_now), not display chars
+                # which change when DISP cycles through TIME/DATE/ALARM/YEAR.
                 if not self._board_editing:
-                    try:
-                        h = int(chars[0:2])
-                        m = int(chars[2:4])
-                        s = int(chars[4:6])
+                    h = data.get('hour')
+                    m = data.get('minute')
+                    s = data.get('second')
+                    if h is not None and m is not None and s is not None:
                         if m == 0 and s == 0 and h != self._last_announced_hour:
                             self._last_announced_hour = h
                             self._log_widget.append_info(f"Hourly chime: {h}:00")
-                            self._voice_engine.speak(f"现在是北京时间{h}点整")
+                            self._voice_engine.speak(f"现在是上海时间{h}点整")
                         self._auto_dn_check(board_h=h, board_m=m)
-                    except (ValueError, IndexError):
-                        pass
             elif cat == 'LED':
                 self._mirror_panel.update_leds(data if isinstance(data, int) else 0)
             elif cat == 'MODE':
@@ -475,14 +544,39 @@ class MainWindow(QMainWindow):
     # =========================================================================
 
     def _send_ntp_cmds(self, cmds):
-        """Send time-set commands staggered by 80ms to avoid MCU buffer overflow."""
-        def send_next(idx):
-            if idx < len(cmds):
-                self._serial_worker.enqueue(cmds[idx])
-                self._log_widget.append_send(cmds[idx])
-                if idx + 1 < len(cmds):
-                    QTimer.singleShot(80, lambda: send_next(idx + 1))
-        send_next(0)
+        """Enqueue time-set commands. Serial worker paces them with 80ms gaps."""
+        for cmd in cmds:
+            self._serial_worker.enqueue(cmd)
+            self._log_widget.append_send(cmd)
+
+    def _on_ntp_done(self, result):
+        """Handle NTP response — runs in main thread via Qt auto-connection."""
+        if not self._ntp_in_progress:
+            return
+        self._ntp_fallback_timer.stop()
+        success, srv, dt, err = result
+        if success:
+            delta_ms = int((datetime.now() - self._ntp_start_ms).total_seconds() * 1000)
+            cmds = [
+                f"*SET:DATE YEAR MONTH DATE {dt.year} {dt.month:02d} {dt.day:02d}\r\n",
+                f"*SET:TIME HOUR MIN SEC {dt.hour:02d} {dt.minute:02d} {dt.second:02d}\r\n",
+                "*NTP SYNC\r\n",
+            ]
+            self._send_ntp_cmds(cmds)
+            self._stats_logger.log("timesync", srv, f"{delta_ms}ms", delta_ms=delta_ms)
+            self._log_widget.append_info(
+                f"NTP synced from {srv}: {dt.strftime('%Y-%m-%d %H:%M:%S')} BJT ({delta_ms}ms)")
+            self._ntp_in_progress = False
+            self._status_ntp.setText(f"NTP: {dt.strftime('%H:%M:%S')}")
+            self._status_ntp.setStyleSheet(
+                "color: #66FF66; padding: 0 8px; border-left: 1px solid #CCC;")
+        else:
+            self._ntp_in_progress = False
+            self._stats_logger.log("error", "ntp_fail", err)
+            self._log_widget.append_info(f"NTP sync failed: {err}")
+            self._status_ntp.setText("NTP: failed")
+            self._status_ntp.setStyleSheet(
+                "color: #FF4444; padding: 0 8px; border-left: 1px solid #CCC;")
 
     def _ntp_sync(self, server="ntp.aliyun.com"):
         if not self._serial_worker.is_connected():
@@ -491,6 +585,12 @@ class MainWindow(QMainWindow):
         if self._ntp_in_progress:
             self._log_widget.append_info("NTP sync already in progress — skipped")
             return
+
+        # Bounce to main thread if called from worker (e.g. agent tool)
+        if QThread.currentThread() != QApplication.instance().thread():
+            self._ntp_requested.emit(server)
+            return
+
         self._ntp_in_progress = True
         self._ntp_start_ms = datetime.now()
         self._status_ntp.setText("NTP: syncing...")
@@ -498,75 +598,28 @@ class MainWindow(QMainWindow):
             "color: #FFAA33; padding: 0 8px; border-left: 1px solid #CCC;"
         )
 
-        # 2-second fallback: if NTP doesn't respond, use PC local time
-        self._ntp_fallback_timer = QTimer()
-        self._ntp_fallback_timer.setSingleShot(True)
-        self._ntp_fallback_timer.timeout.connect(self._ntp_fallback_local)
-        self._ntp_fallback_timer.start(2000)
-
         fallbacks = ["ntp.aliyun.com", "cn.pool.ntp.org",
                      "pool.ntp.org", "time.windows.com"]
         servers = [server] + [s for s in fallbacks if s != server]
         self._log_widget.append_info(f"NTP syncing — tries: {' → '.join(servers)}")
 
-        class NtpThread(QThread):
-            result_ready = pyqtSignal(object)
-
-            def __init__(self, servers, parent=None):
-                super().__init__(parent)
-                self._servers = servers
-
-            def run(self):
-                last_err = "unknown"
-                for srv in self._servers:
-                    try:
-                        client = ntplib.NTPClient()
-                        response = client.request(srv, version=3, timeout=2)
-                        dt = datetime.fromtimestamp(response.tx_time, tz=timezone.utc) + timedelta(hours=8)
-                        self.result_ready.emit((True, srv, dt, None))
-                        return
-                    except Exception as e:
-                        last_err = str(e)
-                        continue
-                self.result_ready.emit((False, self._servers[0], None, last_err))
-
-        def on_done(result):
-            if not self._ntp_in_progress:
-                return  # Fallback already used
-            self._ntp_fallback_timer.stop()
-            success, srv, dt, err = result
-            if success:
-                delta_ms = int((datetime.now() - self._ntp_start_ms).total_seconds() * 1000)
-                cmds = [
-                    f"*SET:DATE YEAR MONTH DATE {dt.year} {dt.month:02d} {dt.day:02d}\r\n",
-                    f"*SET:TIME HOUR MIN SEC {dt.hour:02d} {dt.minute:02d} {dt.second:02d}\r\n",
-                    "*NTP SYNC\r\n",
-                ]
-                self._send_ntp_cmds(cmds)
-                self._stats_logger.log("timesync", srv, f"{delta_ms}ms", delta_ms=delta_ms)
-                self._log_widget.append_info(
-                    f"NTP synced from {srv}: {dt.strftime('%Y-%m-%d %H:%M:%S')} BJT ({delta_ms}ms)")
-                self._ntp_in_progress = False
-                self._status_ntp.setText(f"NTP: {dt.strftime('%H:%M:%S')}")
-                self._status_ntp.setStyleSheet(
-                    "color: #66FF66; padding: 0 8px; border-left: 1px solid #CCC;")
-            else:
-                self._ntp_in_progress = False
-                self._stats_logger.log("error", "ntp_fail", err)
-                self._log_widget.append_info(f"NTP sync failed: {err}")
-                self._status_ntp.setText("NTP: failed")
-                self._status_ntp.setStyleSheet(
-                    "color: #FF4444; padding: 0 8px; border-left: 1px solid #CCC;")
-
-        self._ntp_thread = NtpThread(servers)
-        self._ntp_thread.result_ready.connect(on_done)
+        self._ntp_thread = _NtpThread(servers)
+        self._ntp_thread.result_ready.connect(self._on_ntp_done)
         self._ntp_thread.finished.connect(self._ntp_thread.deleteLater)
         self._ntp_thread.start()
 
+        # 8-second fallback: if all 4 NTP servers fail (1.5s each), use PC time
+        self._ntp_fallback_timer = QTimer()
+        self._ntp_fallback_timer.setSingleShot(True)
+        self._ntp_fallback_timer.timeout.connect(self._ntp_fallback_local)
+        self._ntp_fallback_timer.start(8000)
+
     def _ntp_fallback_local(self):
-        """Fallback: use PC local time when NTP doesn't respond within 2 seconds."""
+        """Fallback: use PC local time when NTP doesn't respond within 8 seconds."""
         if not self._ntp_in_progress:
             return
+        if self._ntp_thread and self._ntp_thread.isRunning():
+            self._ntp_thread.terminate()
         self._ntp_in_progress = False
         now = datetime.now()
         cmds = [
@@ -577,7 +630,7 @@ class MainWindow(QMainWindow):
         self._send_ntp_cmds(cmds)
         self._stats_logger.log("timesync", "local_fallback")
         self._log_widget.append_info(
-            f"NTP timeout (2s) — using PC local time: {now.strftime('%Y-%m-%d %H:%M:%S')}")
+            f"NTP timeout (8s) — using PC local time: {now.strftime('%Y-%m-%d %H:%M:%S')}")
         self._status_ntp.setText(f"LOCAL: {now.strftime('%H:%M:%S')}")
         self._status_ntp.setStyleSheet(
             "color: #FFAA33; padding: 0 8px; border-left: 1px solid #CCC;")
@@ -606,7 +659,7 @@ class MainWindow(QMainWindow):
             sr_h, sr_m, ss_h, ss_m = self._online_sun
         else:
             try:
-                city = LocationInfo("Beijing", "China", "Asia/Shanghai", 39.9042, 116.4074)
+                city = LocationInfo("Shanghai", "China", "Asia/Shanghai", 31.2304, 121.4737)
                 if self._board_date:
                     yr, mo, dy = self._board_date
                     calc_date = date(yr, mo, dy)
@@ -666,7 +719,7 @@ class MainWindow(QMainWindow):
                         return
                     sr_utc = data["results"]["sunrise"]  # e.g. "2026-06-17T21:39:00+00:00"
                     ss_utc = data["results"]["sunset"]
-                    # Parse ISO 8601 UTC → Beijing time (UTC+8)
+                    # Parse ISO 8601 UTC → Shanghai time (UTC+8)
                     from datetime import datetime as dt
                     sr_dt = dt.fromisoformat(sr_utc)
                     ss_dt = dt.fromisoformat(ss_utc)
@@ -684,7 +737,7 @@ class MainWindow(QMainWindow):
                 self._online_sun = (sr_h, sr_m, ss_h, ss_m)
                 self._log_widget.append_info(
                     f"Online sun: sunrise {sr_h:02d}:{sr_m:02d}, "
-                    f"sunset {ss_h:02d}:{ss_m:02d} (Beijing time)")
+                    f"sunset {ss_h:02d}:{ss_m:02d} (Shanghai time)")
                 self._auto_dn_check()
             else:
                 self._log_widget.append_info(f"Online sun query failed: {result[1]}")
@@ -725,7 +778,7 @@ class MainWindow(QMainWindow):
 
             def run(self):
                 try:
-                    url = "https://wttr.in/Beijing?format=%C+%t"
+                    url = "https://wttr.in/Shanghai?format=%C+%t"
                     resp = requests.get(url, headers={"User-Agent": "S800-Clock/1.0"}, timeout=5)
                     raw = resp.text.strip().strip('"')
                     parts = raw.split()

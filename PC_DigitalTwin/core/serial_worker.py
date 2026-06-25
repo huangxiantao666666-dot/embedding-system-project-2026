@@ -74,7 +74,8 @@ class SerialWorker(QThread):
                 except Exception as e:
                     self.error_occurred.emit(f"Unexpected error: {e}")
 
-                # Drain send queue
+                # Drain send queue — pace sends so the board has time to
+                # process each command before the next one arrives.
                 while not self._send_queue.empty():
                     try:
                         cmd = self._send_queue.get_nowait()
@@ -82,6 +83,9 @@ class SerialWorker(QThread):
                             if self._serial and self._serial.is_open:
                                 self._serial.write(cmd.encode('ascii', errors='replace'))
                                 self._serial.flush()
+                        # Small gap between consecutive commands
+                        if not self._send_queue.empty():
+                            self.msleep(80)
                     except queue.Empty:
                         break
                     except serial.SerialException as e:
