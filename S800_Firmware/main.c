@@ -510,16 +510,17 @@ static void LoadDateShort(uint8_t* buf, DateTime* t) {
         buf[1] += 37; // DP after year
         buf[3] += 37; // DP after month
     } else {
-        buf[7] = (uint8_t)((t->year / 10) % 10);
-        buf[6] = (uint8_t)(t->year % 10);
-        buf[5] = t->month / 10;
-        buf[4] = t->month % 10;
-        buf[3] = t->day / 10;
-        buf[2] = t->day % 10;
-        buf[1] = 36;
-        buf[0] = 36;
-        buf[2] += 37; // DP after day
-        buf[4] += 37; // DP after month
+        // RIGHT format: DD.MM.YY at positions 0-5, blanks at 6-7
+        buf[0] = t->day % 10;                    // DD ones
+        buf[1] = t->day / 10;                    // DD tens
+        buf[2] = t->month % 10;                  // MM ones
+        buf[3] = t->month / 10;                  // MM tens
+        buf[4] = t->year % 10;                   // YY ones
+        buf[5] = (uint8_t)((t->year / 10) % 10); // YY tens
+        buf[6] = 36;
+        buf[7] = 36;
+        buf[1] += 37; // DP after DD (between DD.MM)
+        buf[3] += 37; // DP after MM (between MM.YY)
     }
 }
 
@@ -814,11 +815,19 @@ static void BuildDisplay(void) {
             case MODE_DATE:       LoadDate(g_disp_buf, &g_now);       break;
             case MODE_DATE_SHORT: LoadDateShort(g_disp_buf, &g_now); break;
             case MODE_YEAR:
-                for(i = 0; i < 4; i++) g_disp_buf[i] = 36;
-                g_disp_buf[4] = (uint8_t)((g_now.year / 1000) % 10);
-                g_disp_buf[5] = (uint8_t)((g_now.year / 100) % 10);
-                g_disp_buf[6] = (uint8_t)((g_now.year / 10) % 10);
-                g_disp_buf[7] = (uint8_t)(g_now.year % 10);
+                if(!g_reverse) {
+                    for(i = 0; i < 4; i++) g_disp_buf[i] = 36;
+                    g_disp_buf[4] = (uint8_t)((g_now.year / 1000) % 10);
+                    g_disp_buf[5] = (uint8_t)((g_now.year / 100) % 10);
+                    g_disp_buf[6] = (uint8_t)((g_now.year / 10) % 10);
+                    g_disp_buf[7] = (uint8_t)(g_now.year % 10);
+                } else {
+                    g_disp_buf[0] = (uint8_t)(g_now.year % 10);
+                    g_disp_buf[1] = (uint8_t)((g_now.year / 10) % 10);
+                    g_disp_buf[2] = (uint8_t)((g_now.year / 100) % 10);
+                    g_disp_buf[3] = (uint8_t)((g_now.year / 1000) % 10);
+                    for(i = 4; i < 8; i++) g_disp_buf[i] = 36;
+                }
                 break;
             default: break;
         }
@@ -1777,6 +1786,7 @@ int main(void) {
     uint32_t keyPressTime = 0;
     bool     longSent = false;
     uint8_t  longKey = 0;
+    bool     func_deferred = false;
 
     // Timing state
     uint32_t last1s = 0;
@@ -1832,7 +1842,13 @@ int main(void) {
 
                 // Key dispatch — send *EVT:KEY for every physical key press
                 switch(k) {
-                    case 0x01: KeyFunc();   UART_Tx("*EVT:KEY FUNC\r\n");   break;  // SW1
+                    case 0x01: UART_Tx("*EVT:KEY FUNC\r\n");
+                        if(g_alarm_ringing || g_triple_ringing) {
+                            KeyFunc();  // Alarm stop: immediate on press
+                        } else {
+                            func_deferred = true;  // Edit cycle: wait for release
+                        }
+                        break;  // SW1
                     case 0x02: EditShift(); UART_Tx("*EVT:KEY SHIFT\r\n");  break;  // SW2
                     case 0x04: EditAdd();   UART_Tx("*EVT:KEY ADD\r\n");    break;  // SW3
                     case 0x08: EditSave();  UART_Tx("*EVT:KEY SAVE\r\n");   break;  // SW4
@@ -1879,6 +1895,7 @@ int main(void) {
             if((g_tick_ms - keyPressTime) >= 1000) {
                 longSent = true;
                 if((longKey & 0x01)) {  // FUNC long = SAVE
+                    func_deferred = false;
                     EditSave();
                 }
                 if((longKey & 0x04)) {  // ADD long = auto-repeat
@@ -1891,6 +1908,22 @@ int main(void) {
                 keyPressTime = g_tick_ms - 1000;
                 EditAdd();
             }
+        }
+
+        // FUNC short-press on release (deferred from press edge to avoid
+        // EditEnter overwriting g_edit before the long-press save)
+        if(func_deferred && (curKey & 0x01) && !longSent) {
+            switch(g_state) {
+                case STATE_NORMAL:      EditEnter(STATE_EDIT_DATE); break;
+                case STATE_EDIT_DATE:   EditEnter(STATE_EDIT_TIME); break;
+                case STATE_EDIT_TIME:   EditEnter(STATE_EDIT_ALARM); break;
+                case STATE_EDIT_ALARM:  EditEnter(STATE_EDIT_DATE); break;
+                default: break;
+            }
+            func_deferred = false;
+        }
+        if(func_deferred && curKey == 0xFF) {
+            func_deferred = false;  // safety clear when all keys released
         }
 
         // --- I2C Key handling done ---

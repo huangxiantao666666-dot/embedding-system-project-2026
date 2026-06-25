@@ -3,7 +3,7 @@
 <title>Static Call Graph - [.\Objects\mySysTick.axf]</title></head>
 <body><HR>
 <H1>Static Call Graph for image .\Objects\mySysTick.axf</H1><HR>
-<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 5060750: Last Updated: Thu Jun 25 11:24:13 2026
+<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 5060750: Last Updated: Thu Jun 25 12:03:23 2026
 <BR><P>
 <H3>Maximum Stack Usage =        448 bytes + Unknown(Functions without stacksize, Cycles, Untraceable Function Pointers)</H3><H3>
 Call chain for Maximum Stack Depth:</H3>
@@ -703,7 +703,7 @@ Global Symbols
 <BR><BR>[Called By]<UL><LI><a href="#[2a]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__printf
 </UL>
 
-<P><STRONG><a name="[1e]"></a>main</STRONG> (Thumb, 2856 bytes, Stack size 88 bytes, main.o(i.main))
+<P><STRONG><a name="[1e]"></a>main</STRONG> (Thumb, 2954 bytes, Stack size 88 bytes, main.o(i.main))
 <BR><BR>[Stack]<UL><LI>Max Depth = 448 + Unknown Stack Size
 <LI>Call Chain = main &rArr; ProcessCommand &rArr; SendImmediateDisp &rArr; __2sprintf &rArr; _printf_char_common &rArr; __printf
 </UL>
@@ -731,6 +731,7 @@ Global Symbols
 <LI><a href="#[50]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;GPIOInit
 <LI><a href="#[77]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;EditShift
 <LI><a href="#[4f]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;EditSave
+<LI><a href="#[6d]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;EditEnter
 <LI><a href="#[4d]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;EditAdd
 <LI><a href="#[4b]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;ClockInit
 <LI><a href="#[4a]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;BuzzerOn
@@ -793,7 +794,7 @@ Local Symbols
 <BR>[Called By]<UL><LI><a href="#[1e]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
 </UL>
 
-<P><STRONG><a name="[3a]"></a>BuildDisplay</STRONG> (Thumb, 768 bytes, Stack size 16 bytes, main.o(i.BuildDisplay))
+<P><STRONG><a name="[3a]"></a>BuildDisplay</STRONG> (Thumb, 888 bytes, Stack size 16 bytes, main.o(i.BuildDisplay))
 <BR><BR>[Stack]<UL><LI>Max Depth = 24<LI>Call Chain = BuildDisplay &rArr; LoadTime
 </UL>
 <BR>[Calls]<UL><LI><a href="#[3c]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;LoadTime
@@ -867,7 +868,8 @@ Local Symbols
 </UL>
 
 <P><STRONG><a name="[6d]"></a>EditEnter</STRONG> (Thumb, 86 bytes, Stack size 0 bytes, main.o(i.EditEnter))
-<BR><BR>[Called By]<UL><LI><a href="#[6b]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;KeyFunc
+<BR><BR>[Called By]<UL><LI><a href="#[1e]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
+<LI><a href="#[6b]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;KeyFunc
 </UL>
 
 <P><STRONG><a name="[4f]"></a>EditSave</STRONG> (Thumb, 236 bytes, Stack size 8 bytes, main.o(i.EditSave))

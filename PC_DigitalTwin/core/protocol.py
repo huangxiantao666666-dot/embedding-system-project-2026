@@ -85,8 +85,15 @@ class ProtocolParser:
         # OK response (may have payload)
         elif upper.startswith('OK'):
             result['type'] = 'response'
-            result['category'] = 'OK'
             data = s[2:].strip()
+            # Distinguish *GET response formats:
+            #   YYYY.MM.DD → DATE   HH.MM.SS → TIME/ALARM
+            if len(data) == 10 and data[4] == '.' and data[7] == '.':
+                result['category'] = 'OK_DATE'
+            elif len(data) == 8 and data[2] == '.' and data[5] == '.':
+                result['category'] = 'OK_TIME'
+            else:
+                result['category'] = 'OK'
             result['data'] = data if data else ''
 
         # Bare ON/OFF — *GET:DISPLAY response (no OK prefix!)

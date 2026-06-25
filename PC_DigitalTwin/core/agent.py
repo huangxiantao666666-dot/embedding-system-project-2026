@@ -23,8 +23,8 @@ if os.path.exists(_env_path):
 
 SYSTEM_PROMPT = """\
 You are the S800 Smart Networked Clock assistant. You control a TM4C1294 board
-via serial commands. You can set time, date, alarm, display mode, format,
-scroll message, simulate key presses, sync NTP time, and fetch weather.
+via serial commands. You can set and query time, date, alarm, display mode,
+format, scroll message, simulate key presses, sync NTP time, and fetch weather.
 
 Available commands (all sent over serial with \\r\\n terminator):
 
@@ -32,15 +32,24 @@ TIME & DATE:
 - *SET:TIME HOUR MIN SEC h m s       (h 0-23, m 0-59, s 0-59)
 - *SET:DATE YEAR MONTH DATE y m d    (y 0-9999, m 1-12, d 1-31)
 - *SET:ALARM HOUR MIN SEC h m s      (h 0-23, m 0-59, s 0-59)
+- *GET:TIME                          query current time
+- *GET:DATE                          query current date
+- *GET:ALARM                         query alarm time
 
 DISPLAY & MODE:
 - *SET:DISPLAY ON|OFF                turn display on/off
 - *SET:FORMAT LEFT|RIGHT             normal or horizontally mirrored
 - *SET:MODE DAY|NIGHT                brightness mode
 - *SET:MSG <text>                    scroll message on display
+- *GET:DISPLAY                       query display state (ON/OFF)
+- *GET:FORMAT                        query format direction (LEFT/RIGHT)
 
 KEY SIMULATION:
 - *SET:KEY FUNC|SHIFT|ADD|SAVE|DISP|SPEED|FORMAT|EXT|USER1|USER2
+
+WEATHER & LED:
+- *SET:WEA <temp> <COND>             set weather (COND=SUN/CLD/OVC/RAI/SNO/FOG)
+- *SET:BEEP <ms>                     sound buzzer (10-5000ms)
 
 SYSTEM:
 - *PING                              check board uptime
@@ -54,7 +63,8 @@ When the user asks to:
 - "sync time" or "sync NTP": use sync_ntp tool
 - "get weather" or "weather": use fetch_weather tool (fetches live weather)
 - "beep" or "sound buzzer": use beep tool (10-5000ms, default 200ms)
-- Set time/date/alarm/mode/display/format: use the corresponding tool
+- Set time/date/alarm/mode/display/format: use the corresponding set_* tool
+- Query time/date/alarm/display/format: use the corresponding get_* tool
 - Press a button: use press_key tool
 - Reset the board: use reset_board tool
 
@@ -63,7 +73,7 @@ writes in Chinese). Only use one tool per response unless the user asks for
 multiple things at once."""
 
 
-def _make_tools(send_command, trigger_ntp, trigger_weather):
+def _make_tools(send_command, send_and_wait, trigger_ntp, trigger_weather):
     """Create tool functions closed over the MainWindow callbacks."""
 
     @tool
@@ -144,6 +154,18 @@ def _make_tools(send_command, trigger_ntp, trigger_weather):
         return f"NTP sync started from {server}. The board time will update shortly."
 
     @tool
+    def set_weather(temperature: int, condition: str) -> str:
+        """Manually set the weather on the S800 board.
+        temperature: degrees Celsius (e.g., -5 to 45).
+        condition: one of SUN, CLD, OVC, RAI, SNO, FOG."""
+        c = condition.upper()
+        valid = {"SUN", "CLD", "OVC", "RAI", "SNO", "FOG"}
+        if c not in valid:
+            return f"Error: condition must be one of {', '.join(sorted(valid))}"
+        send_command(f"*SET:WEA {temperature} {c}\r\n")
+        return f"Weather set: {c} {temperature}°C"
+
+    @tool
     def fetch_weather() -> str:
         """Fetch live Shanghai weather from wttr.in and show it on the S800 board.
         Returns the actual weather condition and temperature."""
@@ -200,10 +222,53 @@ def _make_tools(send_command, trigger_ntp, trigger_weather):
         send_command(f"*SET:BEEP {duration_ms}\r\n")
         return f"Buzzer sounded for {duration_ms}ms"
 
+    # --- GET tools ---
+    @tool
+    def get_time() -> str:
+        """Query the current time from the S800 board. Returns HH:MM:SS."""
+        resp = send_and_wait("*GET:TIME\r\n")
+        if resp and resp.get('category') == 'OK_TIME':
+            return f"Board time: {resp['data']}"
+        return "Failed to get time from board (timeout or no response)."
+
+    @tool
+    def get_date() -> str:
+        """Query the current date from the S800 board. Returns YYYY.MM.DD."""
+        resp = send_and_wait("*GET:DATE\r\n")
+        if resp and resp.get('category') == 'OK_DATE':
+            return f"Board date: {resp['data']}"
+        return "Failed to get date from board (timeout or no response)."
+
+    @tool
+    def get_alarm() -> str:
+        """Query the alarm time set on the S800 board. Returns HH:MM:SS."""
+        resp = send_and_wait("*GET:ALARM\r\n")
+        if resp and resp.get('category') == 'OK_TIME':
+            return f"Alarm time: {resp['data']}"
+        return "Failed to get alarm from board (timeout or no response)."
+
+    @tool
+    def get_display() -> str:
+        """Query whether the S800 display is ON or OFF."""
+        resp = send_and_wait("*GET:DISPLAY\r\n")
+        if resp and resp.get('category') == 'DISPLAY':
+            on = resp['data']
+            return f"Display is {'ON' if on else 'OFF'}"
+        return "Failed to get display state from board."
+
+    @tool
+    def get_format() -> str:
+        """Query the display format (LEFT or RIGHT) from the S800 board."""
+        resp = send_and_wait("*GET:FORMAT\r\n")
+        if resp and resp.get('category') == 'FORMAT':
+            return f"Display format: {resp['data']}"
+        return "Failed to get format from board."
+
     return [
         set_time, set_date, set_alarm,
-        set_display, set_format, set_mode, set_message,
+        set_display, set_format, set_mode, set_message, set_weather,
         press_key,
+        get_time, get_date, get_alarm, get_display, get_format,
         sync_ntp, fetch_weather,
         reset_board, ping_board, beep,
     ]
@@ -212,7 +277,7 @@ def _make_tools(send_command, trigger_ntp, trigger_weather):
 class S800Agent:
     """LangGraph ReAct agent for natural language S800 board control."""
 
-    def __init__(self, send_command, trigger_ntp=None, trigger_weather=None):
+    def __init__(self, send_command, send_and_wait=None, trigger_ntp=None, trigger_weather=None):
         api_key = os.environ.get("DEEPSEEK_API_KEY")
         base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
         model_name = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
@@ -222,6 +287,7 @@ class S800Agent:
                 "DEEPSEEK_API_KEY not set. Check submission/.env file.")
 
         self._send_command = send_command
+        self._send_and_wait = send_and_wait or (lambda cmd, timeout=3.0: None)
         self._trigger_ntp = trigger_ntp or (lambda s: None)
         self._trigger_weather = trigger_weather or (lambda: None)
 
@@ -235,6 +301,7 @@ class S800Agent:
 
         tools = _make_tools(
             self._send_command,
+            self._send_and_wait,
             self._trigger_ntp,
             self._trigger_weather,
         )

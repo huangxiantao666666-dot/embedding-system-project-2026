@@ -27,6 +27,7 @@ Entry point: run this file to launch the PC application.
 
 import sys
 import time
+import threading
 from datetime import datetime, timezone, timedelta, date
 
 import serial
@@ -53,6 +54,7 @@ from core.agent import S800Agent
 from ui.mirror_panel import MirrorPanel
 from ui.control_panel import ControlPanel
 from ui.log_widget import LogWidget
+from ui.get_info_panel import GetInfoPanel
 from ui.agent_panel import AgentPanel
 
 
@@ -125,6 +127,14 @@ class MainWindow(QMainWindow):
         self._ntp_in_progress = False
         self._ntp_thread = None
 
+        # Track pending *GET to disambiguate TIME vs ALARM (both HH.MM.SS)
+        self._pending_get = None
+
+        # Response-wait mechanism: GET tools block until serial reply arrives
+        self._resp_event = threading.Event()
+        self._resp_data = None
+        self._resp_lock = threading.Lock()
+
         # Weather fetch dedup
         self._wx_in_progress = False
         self._last_user2_evt = 0
@@ -144,6 +154,7 @@ class MainWindow(QMainWindow):
         try:
             self._agent = S800Agent(
                 send_command=self._send_command,
+                send_and_wait=self._send_and_wait,
                 trigger_ntp=self._ntp_sync,
                 trigger_weather=self._weather_fetch,
             )
@@ -173,10 +184,18 @@ class MainWindow(QMainWindow):
         splitter.setSizes([520, 560])
         self.setCentralWidget(splitter)
 
-        # --- Log Dock ---
+        # --- Log Dock (left: scrolling log, right: GET info) ---
         self._log_widget = LogWidget()
+        self._get_info_panel = GetInfoPanel()
+        self._get_info_panel.refresh_requested.connect(self._refresh_all_get)
+
+        log_splitter = QSplitter(Qt.Horizontal)
+        log_splitter.addWidget(self._log_widget)
+        log_splitter.addWidget(self._get_info_panel)
+        log_splitter.setSizes([620, 240])
+
         dock = QDockWidget("Send/Receive Log", self)
-        dock.setWidget(self._log_widget)
+        dock.setWidget(log_splitter)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         dock.setStyleSheet(
             "QDockWidget { color: #444; }"
@@ -377,19 +396,51 @@ class MainWindow(QMainWindow):
             return
         self._serial_worker.enqueue(cmd)
         self._log_widget.append_send(cmd)
+        # Track pending *GET to disambiguate TIME vs ALARM (both return HH.MM.SS)
+        upper = cmd.upper()
+        if '*GET:ALARM' in upper:
+            self._pending_get = 'ALARM'
+        elif '*GET:TIME' in upper:
+            self._pending_get = 'TIME'
+        elif '*GET:DATE' in upper:
+            self._pending_get = 'DATE'
         if '*RST' in cmd.upper():
             self._stats_logger.log("reset", "rst_command")
+
+    def _send_and_wait(self, cmd, timeout=3.0):
+        """Send a command and block until the board replies. Returns parsed response
+        dict or None on timeout. Used by agent GET tools so the LLM sees the result."""
+        with self._resp_lock:
+            self._resp_event.clear()
+            self._resp_data = None
+        self._send_command(cmd)
+        if self._resp_event.wait(timeout):
+            with self._resp_lock:
+                return self._resp_data
+        self._log_widget.append_info(f"Timeout waiting for response: {cmd.strip()}")
+        return None
 
     def _sync_on_connect(self):
         if not self._serial_worker.is_connected():
             return
-        for cmd in ["*PING", "*GET:DISPLAY", "*GET:FORMAT", "*GET:DATE"]:
-            self._serial_worker.enqueue(cmd + "\r\n")
-            self._log_widget.append_send(cmd + "\r\n")
+        self._serial_worker.enqueue("*PING\r\n")
+        self._log_widget.append_send("*PING\r\n")
+        for cmd in ["*GET:DISPLAY", "*GET:FORMAT", "*GET:DATE",
+                    "*GET:TIME", "*GET:ALARM"]:
+            self._send_command(cmd + "\r\n")
         # Auto-fetch weather on connect so USER2 has data ready
         QTimer.singleShot(600, self._weather_fetch)
         # Auto Day/Night: sync immediately on connect
         QTimer.singleShot(800, self._auto_dn_check)
+
+    def _refresh_all_get(self):
+        """Send all *GET commands to refresh the info panel."""
+        if not self._serial_worker.is_connected():
+            return
+        self._log_widget.append_info("Refreshing all GET info...")
+        for cmd in ["*GET:DISPLAY", "*GET:FORMAT", "*GET:DATE",
+                    "*GET:TIME", "*GET:ALARM"]:
+            self._send_command(cmd + "\r\n")
 
     def _on_virtual_key(self, name):
         self._send_command(f"*SET:KEY {name}\r\n")
@@ -414,6 +465,12 @@ class MainWindow(QMainWindow):
     def _on_serial_line(self, line):
         parsed = ProtocolParser.parse(line)
         self._log_widget.append_recv(parsed)
+
+        # Signal any waiting agent GET tool
+        with self._resp_lock:
+            if not self._resp_event.is_set():
+                self._resp_data = parsed
+                self._resp_event.set()
 
         if parsed['type'] == 'event':
             cat = parsed['category']
@@ -443,6 +500,7 @@ class MainWindow(QMainWindow):
                             self._log_widget.append_info(f"Hourly chime: {h}:00")
                             self._voice_engine.speak(f"现在是上海时间{h}点整")
                         self._auto_dn_check(board_h=h, board_m=m)
+                        self._get_info_panel.set_time(h, m, s)
             elif cat == 'LED':
                 self._mirror_panel.update_leds(data if isinstance(data, int) else 0)
             elif cat == 'MODE':
@@ -472,8 +530,7 @@ class MainWindow(QMainWindow):
                         parts = data.get('value', '').split('.')
                         if len(parts) == 3:
                             self._board_date = (int(parts[0]), int(parts[1]), int(parts[2]))
-                            self._log_widget.append_info(
-                                f"Board date: {parts[0]}-{parts[1]}-{parts[2]}")
+                            self._get_info_panel.set_date(int(parts[0]), int(parts[1]), int(parts[2]))
                     except (ValueError, IndexError):
                         pass
                 if data.get('target') == 'ALARM':
@@ -481,6 +538,12 @@ class MainWindow(QMainWindow):
                     self._status_alarm.setStyleSheet(
                         "color: #FF4444; padding: 0 8px; border-left: 1px solid #CCC;"
                     )
+                    try:
+                        parts = data.get('value', '').split('.')
+                        if len(parts) == 3:
+                            self._get_info_panel.set_alarm(int(parts[0]), int(parts[1]), int(parts[2]))
+                    except (ValueError, IndexError):
+                        pass
             elif cat == 'KEY':
                 self._stats_logger.log("key", data)
                 self._mirror_panel.highlight_button(data)
@@ -510,7 +573,9 @@ class MainWindow(QMainWindow):
             cat = parsed['category']
             data = parsed['data']
             if cat == 'DISPLAY':
-                self._status_mode.setText(f"DISP: {'ON' if data else 'OFF'}")
+                on = bool(data)
+                self._status_mode.setText(f"DISP: {'ON' if on else 'OFF'}")
+                self._get_info_panel.set_display(on)
             elif cat == 'FORMAT':
                 self._status_fmt.setText(f"FMT: {data}")
                 self._mirror_panel.sync_format(data)
@@ -518,16 +583,27 @@ class MainWindow(QMainWindow):
                 self._status_fmt.setStyleSheet(
                     f"color: {color}; padding: 0 8px; border-left: 1px solid #CCC;"
                 )
-            elif cat == 'OK' and isinstance(data, str) and len(data) == 10:
-                # *GET:DATE response: "YYYY.MM.DD"
-                if data[4] == '.' and data[7] == '.':
-                    try:
-                        yr, mo, dy = int(data[0:4]), int(data[5:7]), int(data[8:10])
-                        self._board_date = (yr, mo, dy)
-                        self._log_widget.append_info(
-                            f"Board date (from *GET:DATE): {yr}-{mo:02d}-{dy:02d}")
-                    except (ValueError, IndexError):
-                        pass
+                self._get_info_panel.set_format(data)
+            elif cat == 'OK_DATE' and isinstance(data, str):
+                try:
+                    yr, mo, dy = int(data[0:4]), int(data[5:7]), int(data[8:10])
+                    self._board_date = (yr, mo, dy)
+                    self._get_info_panel.set_date(yr, mo, dy)
+                except (ValueError, IndexError):
+                    pass
+            elif cat == 'OK_TIME' and isinstance(data, str):
+                try:
+                    h, m, s = int(data[0:2]), int(data[3:5]), int(data[6:8])
+                    if self._pending_get == 'ALARM':
+                        self._get_info_panel.set_alarm(h, m, s)
+                    else:
+                        self._get_info_panel.set_time(h, m, s)
+                except (ValueError, IndexError):
+                    pass
+                self._pending_get = None
+            elif cat == 'OK':
+                # Plain OK (no payload) — clear pending
+                self._pending_get = None
 
         elif parsed['type'] == 'pong':
             self._status_uptime.setText(f"Up: {parsed['data']}s")

@@ -1,0 +1,96 @@
+================================================================================
+  S800 智能网络时钟 — 串口命令演示清单
+  波特率 115200 8N1，每行以 \r\n 结尾
+================================================================================
+
+--- 基础通信 ---
+*PING
+*P
+
+--- 时间日期设置 (*SET:DATE / *SET:TIME) ---
+*SET:DATE 2026 06 25
+*SET:TIME 15 30 00
+
+--- 闹钟设置 (*SET:ALARM) ---
+*SET:ALARM 15 31 00
+*SET:ALARM 07 00 00
+*SET:ALARM OFF
+
+--- 天气设置 (*SET:WEA) ---
+*SET:WEA 32 SUN
+*SET:WEA 28 CLD
+*SET:WEA 25 OVC
+*SET:WEA 22 RAI
+*SET:WEA -5 SNO
+*SET:WEA 18 FOG
+
+--- 蜂鸣器 (*SET:BEEP) ---
+*SET:BEEP 200
+*SET:BEEP 500
+*SET:BEEP 1000
+
+--- 显示控制 (*SET:DISPLAY / *SET:FORMAT) ---
+*SET:DISPLAY OFF
+*SET:DISPLAY ON
+*SET:FORMAT RIGHT
+*SET:FORMAT LEFT
+
+--- 模式切换 (*SET:MODE) ---
+*SET:MODE NIGHT
+*SET:MODE DAY
+
+--- 走马灯消息 (*SET:MSG) ---
+*SET:MSG HELLO WORLD
+*SET:MSG S800 CLOCK DEMO
+*SET:MSG 1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ
+
+--- 按键模拟 (*SET:KEY) ---
+*SET:KEY FUNC
+*SET:KEY SHIFT
+*SET:KEY ADD
+*SET:KEY SAVE
+
+--- LED 直接控制 (*SET:LED) ---
+*SET:LED FF
+*SET:LED 00
+*SET:LED AA
+*SET:LED 55
+
+--- 查询命令 (*GET) ---
+*GET:TIME
+*GET:DATE
+*GET:ALARM
+*GET:DISPLAY
+*GET:FORMAT
+
+--- 缩写测试 (大写必输，小写可省) ---
+*SET:DIS O
+*SET:FOR L
+*SET:MOD D
+*SET:MSG TEST ABBREV
+*SET:WEA 30 SUN
+*SET:BEE 300
+*P
+
+--- 综合演示序列 (按顺序发送) ---
+*SET:DATE 2026 06 25
+*SET:TIME 14 59 50
+*SET:ALARM 15 00 00
+*SET:MODE DAY
+*SET:FORMAT LEFT
+*SET:DISPLAY ON
+*SET:WEA 30 SUN
+*SET:MSG S800 CLOCK READY
+*GET:TIME
+*GET:DATE
+*GET:ALARM
+
+================================================================================
+  说明:
+  - 发送时需在每行末尾附加 \r\n (CR+LF)
+  - *SET:WEA 的第一个参数是温度(°C)，第二个是天气类型
+  - *SET:BEEP 参数为毫秒数，范围 10-5000
+  - *SET:LED 参数为 2 位十六进制数 (00-FF)
+  - *SET:KEY 可模拟板端按键，用于远程操控
+  - 缩写规则: 大写字母必须输入，小写字母可选
+================================================================================
