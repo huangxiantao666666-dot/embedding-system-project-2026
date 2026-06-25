@@ -127,8 +127,9 @@ class MainWindow(QMainWindow):
         self._ntp_in_progress = False
         self._ntp_thread = None
 
-        # Track pending *GET to disambiguate TIME vs ALARM (both HH.MM.SS)
-        self._pending_get = None
+        # Track pending *GET to disambiguate TIME vs ALARM (both HH.MM.SS).
+        # FIFO queue so batch sends map correctly to in-order responses.
+        self._pending_gets = []
 
         # Response-wait mechanism: GET tools block until serial reply arrives
         self._resp_event = threading.Event()
@@ -399,11 +400,11 @@ class MainWindow(QMainWindow):
         # Track pending *GET to disambiguate TIME vs ALARM (both return HH.MM.SS)
         upper = cmd.upper()
         if '*GET:ALARM' in upper:
-            self._pending_get = 'ALARM'
+            self._pending_gets.append('ALARM')
         elif '*GET:TIME' in upper:
-            self._pending_get = 'TIME'
+            self._pending_gets.append('TIME')
         elif '*GET:DATE' in upper:
-            self._pending_get = 'DATE'
+            self._pending_gets.append('DATE')
         if '*RST' in cmd.upper():
             self._stats_logger.log("reset", "rst_command")
 
@@ -466,11 +467,12 @@ class MainWindow(QMainWindow):
         parsed = ProtocolParser.parse(line)
         self._log_widget.append_recv(parsed)
 
-        # Signal any waiting agent GET tool
-        with self._resp_lock:
-            if not self._resp_event.is_set():
-                self._resp_data = parsed
-                self._resp_event.set()
+        # Signal waiting agent GET tool — only for responses, not events
+        if parsed['type'] in ('response', 'pong'):
+            with self._resp_lock:
+                if not self._resp_event.is_set():
+                    self._resp_data = parsed
+                    self._resp_event.set()
 
         if parsed['type'] == 'event':
             cat = parsed['category']
@@ -594,16 +596,17 @@ class MainWindow(QMainWindow):
             elif cat == 'OK_TIME' and isinstance(data, str):
                 try:
                     h, m, s = int(data[0:2]), int(data[3:5]), int(data[6:8])
-                    if self._pending_get == 'ALARM':
+                    pending = self._pending_gets.pop(0) if self._pending_gets else None
+                    if pending == 'ALARM':
                         self._get_info_panel.set_alarm(h, m, s)
                     else:
                         self._get_info_panel.set_time(h, m, s)
                 except (ValueError, IndexError):
                     pass
-                self._pending_get = None
             elif cat == 'OK':
-                # Plain OK (no payload) — clear pending
-                self._pending_get = None
+                # Plain OK (no payload) — consume pending if any
+                if self._pending_gets:
+                    self._pending_gets.pop(0)
 
         elif parsed['type'] == 'pong':
             self._status_uptime.setText(f"Up: {parsed['data']}s")
