@@ -5,23 +5,42 @@
 //   - §3.1-§3.7 board-side requirements
 //   - §5 serial protocol with *SET/*GET/*PING/*RST/*EVT
 //*****************************************************************************
+//
+//   ██╗  ██╗██╗   ██╗ █████╗ ███╗   ██╗ ██████╗
+//   ██║  ██║██║   ██║██╔══██╗████╗  ██║██╔════╝
+//   ███████║██║   ██║███████║██╔██╗ ██║██║  ███╗
+//   ██╔══██║██║   ██║██╔══██║██║╚██╗██║██║   ██║
+//   ██║  ██║╚██████╔╝██║  ██║██║ ╚████║╚██████╔╝
+//   ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝
+//
+//   +--------------------------------------------------+
+//   |  X I A N T A O   F I R M W A R E                |
+//   |                                                  |
+//   |  Huang Xiantao  ·  黄贤涛                       |
+//   |  Copyright (c) 2026  All Rights Reserved         |
+//   |  Licensed under the MIT License                  |
+//   |                                                  |
+//   |  "The code is the clock."                        |
+//   +--------------------------------------------------+
+//
+//*****************************************************************************
 
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
-#include "inc/hw_memmap.h"
-#include "inc/hw_types.h"
-#include "inc/hw_ints.h"
-#include "inc/hw_nvic.h"
-#include "driverlib/gpio.h"
-#include "driverlib/pin_map.h"
-#include "driverlib/sysctl.h"
-#include "driverlib/systick.h"
-#include "driverlib/interrupt.h"
-#include "driverlib/uart.h"
-#include "driverlib/i2c.h"
-#include "driverlib/pwm.h"
+#include "hw_memmap.h"
+#include "hw_types.h"
+#include "hw_ints.h"
+#include "hw_nvic.h"
+#include "gpio.h"
+#include "pin_map.h"
+#include "sysctl.h"
+#include "systick.h"
+#include "interrupt.h"
+#include "uart.h"
+#include "i2c.h"
+#include "pwm.h"
 
 //=============================================================================
 // Hardware Defines — S800 Board Peripheral Map
@@ -109,6 +128,7 @@ typedef enum {
     MODE_DATE,
     MODE_ALARM,
     MODE_YEAR,
+    MODE_DATE_SHORT,
     MODE_COUNT
 } DisplayMode;
 
@@ -171,6 +191,12 @@ static bool         g_alarm_enable = true;
 static bool         g_alarm_ringing = false;
 static uint32_t     g_alarm_start = 0;
 
+// g_triple_ringing: true while triple-match chime is sounding (HH==MM==SS).
+//                   Auto-stops after 3 s.  FUNC key also stops it.
+// g_triple_start:   g_tick_ms snapshot when triple-match chime began.
+static bool         g_triple_ringing = false;
+static uint32_t     g_triple_start = 0;
+
 // g_beep_active: true while a *SET:BEEP timed beep is in progress.
 //                Distinct from alarm ringing.  g_beep_end controls timeout.
 static bool         g_beep_active = false;
@@ -178,8 +204,8 @@ static bool         g_beep_active = false;
 // ── Edit State Machine (§3.5) ─────────────────────────────
 // g_state:      current system state → determines BuildDisplay() branch
 //               and FUNC/SHIFT/ADD/SAVE key behaviour.
-// g_disp_mode:  display page in NORMAL state (TIME / DATE / ALARM / YEAR).
-//               DISP key cycles through the four pages.
+// g_disp_mode:  display page in NORMAL state (TIME / DATE / ALARM / YEAR / DATE_SHORT).
+//               DISP key cycles through five pages.
 // g_edit_field: currently selected field in EDIT state (HOUR / MINUTE / SECOND).
 //               SHIFT key rotates it; blink highlights the active field.
 // g_edit_idle:  g_tick_ms of the last edit action.
@@ -465,8 +491,35 @@ static void LoadDate(uint8_t* buf, DateTime* t) {
         buf[2] = t->month % 10;
         buf[1] = t->day / 10;
         buf[0] = t->day % 10;
-        buf[5] += 37;
-        buf[3] += 37;
+        buf[1] += 37; // DP after day (rightmost field in RIGHT mode)
+        buf[3] += 37; // DP after month
+    }
+}
+
+static void LoadDateShort(uint8_t* buf, DateTime* t) {
+    // YY.MM.DD on 8-digit display (last two positions blank)
+    if(!g_reverse) {
+        buf[0] = (uint8_t)((t->year / 10) % 10);   // YY (tens)
+        buf[1] = (uint8_t)(t->year % 10);           // YY (ones)
+        buf[2] = t->month / 10;                     // MM (tens)
+        buf[3] = t->month % 10;                     // MM (ones)
+        buf[4] = t->day / 10;                       // DD (tens)
+        buf[5] = t->day % 10;                       // DD (ones)
+        buf[6] = 36;                                // blank
+        buf[7] = 36;                                // blank
+        buf[1] += 37; // DP after year
+        buf[3] += 37; // DP after month
+    } else {
+        buf[7] = (uint8_t)((t->year / 10) % 10);
+        buf[6] = (uint8_t)(t->year % 10);
+        buf[5] = t->month / 10;
+        buf[4] = t->month % 10;
+        buf[3] = t->day / 10;
+        buf[2] = t->day % 10;
+        buf[1] = 36;
+        buf[0] = 36;
+        buf[2] += 37; // DP after day
+        buf[4] += 37; // DP after month
     }
 }
 
@@ -542,7 +595,7 @@ static void TimeTick(void) {
         g_now.day = 1; g_now.month++;
     }
     if(g_now.month > 12) { g_now.month = 1; g_now.year++; }
-    if(g_now.year > 2099) g_now.year = 2020;
+    if(g_now.year > 9999) g_now.year = 0;
     g_disp_dirty = true;
 }
 
@@ -567,7 +620,7 @@ static void EditSave(void) {
     bool ok = false;
     switch(g_state) {
         case STATE_EDIT_DATE:
-            if(g_edit.year >= 2020 && g_edit.year <= 2099 &&
+            if(g_edit.year >= 0 && g_edit.year <= 9999 &&
                g_edit.month >= 1 && g_edit.month <= 12 &&
                g_edit.day >= 1 && g_edit.day <= MonthDays(g_edit.year, g_edit.month)) {
                 g_now.year = g_edit.year;
@@ -614,7 +667,7 @@ static void EditAdd(void) {
         case STATE_EDIT_DATE:
             if(g_edit_field == FIELD_HOUR) {        // Year
                 g_edit.year++;
-                if(g_edit.year > 2099) g_edit.year = 2020;
+                if(g_edit.year > 9999) g_edit.year = 0;
             } else if(g_edit_field == FIELD_MINUTE) { // Month
                 g_edit.month++;
                 if(g_edit.month > 12) g_edit.month = 1;
@@ -650,6 +703,12 @@ static void KeyFunc(void) {
     if(g_alarm_ringing) {
         g_alarm_ringing = false;
         BuzzerOff();
+        UART_Tx("*EVT:ALARM_OFF\r\n");
+        return;
+    }
+    if(g_triple_ringing) {
+        g_triple_ringing = false;
+        PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
         UART_Tx("*EVT:ALARM_OFF\r\n");
         return;
     }
@@ -752,7 +811,8 @@ static void BuildDisplay(void) {
         switch(g_disp_mode) {
             case MODE_TIME:  LoadTime(g_disp_buf, &g_now);   break;
             case MODE_ALARM: LoadTime(g_disp_buf, &g_alarm); break;
-            case MODE_DATE:  LoadDate(g_disp_buf, &g_now);   break;
+            case MODE_DATE:       LoadDate(g_disp_buf, &g_now);       break;
+            case MODE_DATE_SHORT: LoadDateShort(g_disp_buf, &g_now); break;
             case MODE_YEAR:
                 for(i = 0; i < 4; i++) g_disp_buf[i] = 36;
                 g_disp_buf[4] = (uint8_t)((g_now.year / 1000) % 10);
@@ -763,7 +823,9 @@ static void BuildDisplay(void) {
             default: break;
         }
         // NIGHT mode: blank seconds, show only HH.MM (4 digits)
-        if(g_night_mode) {
+        // Only in normal TIME mode — DISP cycles to DATE/ALARM/YEAR
+        // should show full 8 digits since the user explicitly switched.
+        if(g_night_mode && g_state == STATE_NORMAL && g_disp_mode == MODE_TIME) {
             int ni;
             if(!g_reverse) {
                 for(ni = 4; ni < 8; ni++) g_disp_buf[ni] = 36;
@@ -933,7 +995,8 @@ static void SendImmediateDisp(void) {
         else d8[i] = '_';
     }
     d8[8] = '\0';
-    sprintf(evt, "*EVT:DISP %s %02X\r\n", d8, dpMask);
+    sprintf(evt, "*EVT:DISP %s %02X %02d %02d %02d\r\n", d8, dpMask,
+            g_now.hour, g_now.minute, g_now.second);
     UART_Tx(evt);
 }
 
@@ -1020,7 +1083,8 @@ static void ProcessCommand(char* cmd) {
                 }
             }
             d8[8] = '\0';
-            sprintf(g_tx_buf, "*EVT:DISP %s 00\r\n", d8);
+            sprintf(g_tx_buf, "*EVT:DISP %s 00 %02d %02d %02d\r\n", d8,
+                    g_now.hour, g_now.minute, g_now.second);
             UART_Tx(g_tx_buf);
             return;
         }
@@ -1056,7 +1120,7 @@ static void ProcessCommand(char* cmd) {
             if(hasYr || hasMo || hasDa) {
                 vi = 0;
                 if(hasYr) {
-                    if(vi < n && nums[vi] >= 2020 && nums[vi] <= 2099) { g_now.year = (uint16_t)nums[vi]; vi++; }
+                    if(vi < n && nums[vi] >= 0 && nums[vi] <= 9999) { g_now.year = (uint16_t)nums[vi]; vi++; }
                     else { UART_Tx("ERROR RANGE\r\n"); return; }
                 }
                 if(hasMo) {
@@ -1068,7 +1132,7 @@ static void ProcessCommand(char* cmd) {
                     else { UART_Tx("ERROR RANGE\r\n"); return; }
                 }
             } else if(n >= 3) {
-                if(nums[0] >= 2020 && nums[0] <= 2099) g_now.year = (uint16_t)nums[0];
+                if(nums[0] >= 0 && nums[0] <= 9999) g_now.year = (uint16_t)nums[0];
                 if(nums[1] >= 1 && nums[1] <= 12) g_now.month = (uint8_t)nums[1];
                 if(nums[2] >= 1 && nums[2] <= 31) g_now.day = (uint8_t)nums[2];
             }
@@ -1335,10 +1399,10 @@ static void ProcessCommand(char* cmd) {
             int kn = AbbrevMatch(param, "KEY");
             if(kn > 0) {
                 char* keyname = param + kn;
-                if(strcmp(keyname, "FUNC") == 0)      { KeyFunc(); SendImmediateDisp(); }
-                else if(strcmp(keyname, "SHIFT") == 0) { EditShift(); SendImmediateDisp(); }
-                else if(strcmp(keyname, "ADD") == 0)   { EditAdd(); SendImmediateDisp(); }
-                else if(strcmp(keyname, "SAVE") == 0) { EditSave(); SendImmediateDisp(); }
+                if(strcmp(keyname, "FUNC") == 0)       { KeyFunc(); UART_Tx("*EVT:KEY FUNC\r\n"); SendImmediateDisp(); }
+                else if(strcmp(keyname, "SHIFT") == 0) { EditShift(); UART_Tx("*EVT:KEY SHIFT\r\n"); SendImmediateDisp(); }
+                else if(strcmp(keyname, "ADD") == 0)   { EditAdd(); UART_Tx("*EVT:KEY ADD\r\n"); SendImmediateDisp(); }
+                else if(strcmp(keyname, "SAVE") == 0)  { EditSave(); UART_Tx("*EVT:KEY SAVE\r\n"); SendImmediateDisp(); }
                 else if(strcmp(keyname, "DISP") == 0) {
                     if(g_state == STATE_NORMAL) {
                         if(g_scroll_active) {
@@ -1569,7 +1633,7 @@ static void BootAnimation(void) {
     int i, j;
     // Each array entry is a Seg7Font[] index (0-9=digits, 10-35=A-Z, 36=blank)
     uint8_t id[]   = {5,0,9,1,0,0,5,4};
-    uint8_t name[] = {17,30,10,23,16,33,29,10};  // H,U,A,N,G,H,U,A (pinyin encoding)
+    uint8_t name[] = {33,18,10,23,29,10,24,36};  // X,I,A,N,T,A,O,_
     uint8_t ver[]  = {31,1,36,0,36,36,36,36};    // V,1,_,0,_,_,_,_
     uint8_t all8[] = {8,8,8,8,8,8,8,8};
     uint8_t blank[] = {36,36,36,36,36,36,36,36};
@@ -1718,6 +1782,7 @@ int main(void) {
     uint32_t last1s = 0;
     uint32_t lastBlink = 0;
     uint32_t lastEvt = 0;
+    uint32_t lastLedEvt = 0;
 
     // Main loop (matches FinalProject structure: Show→ReadKey→Process)
     while(1) {
@@ -1725,6 +1790,10 @@ int main(void) {
         if((g_tick_ms - last1s) >= 1000) {
             last1s = g_tick_ms;
             TimeTick();
+            // Push updated time to PC immediately so mirror stays in sync
+            if((int32_t)(g_tick_ms - g_tx_cooldown) >= 0) {
+                SendImmediateDisp();
+            }
         }
 
         // --- Build display buffer (only when content changed) ---
@@ -1889,19 +1958,37 @@ int main(void) {
         }
 
         // --- Alarm ---
+        // Triple-match chime: when HH == MM == SS (e.g. 01:01:01, 12:12:12)
+        // 200ms on/off ringing for ~3 seconds, like a mini-alarm.
+        {
+            static uint8_t g_triple_last = 0xFF;
+            if(!g_alarm_ringing && !g_triple_ringing
+               && g_now.hour == g_now.minute && g_now.minute == g_now.second
+               && g_now.second != g_triple_last && g_tick_ms > 2000) {
+                g_triple_last = g_now.second;
+                g_triple_ringing = true;
+                g_triple_start = g_tick_ms;
+            }
+        }
+
         // Trigger check
         if(!g_alarm_ringing && g_alarm_enable) {
             if(g_now.hour == g_alarm.hour &&
                g_now.minute == g_alarm.minute &&
                g_now.second == g_alarm.second &&
                g_tick_ms > 2000) {  // Skip first 2 seconds to avoid false trigger
+                // Alarm takes priority: stop any triple-match chime
+                if(g_triple_ringing) {
+                    g_triple_ringing = false;
+                    PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
+                }
                 g_alarm_ringing = true;
                 g_alarm_start = g_tick_ms;
                 g_beep_active = true;
                 UART_Tx("*EVT:ALARM\r\n");
             }
         }
-        // Ring handling: 500ms on/off pattern, 10 second timeout
+        // Ring handling: 200ms on/off pattern, 10 second timeout
         if(g_alarm_ringing) {
             uint32_t elapsed = g_tick_ms - g_alarm_start;
             if(elapsed >= 10000) {
@@ -1909,6 +1996,20 @@ int main(void) {
                 BuzzerOff();
                 UART_Tx("*EVT:ALARM_OFF\r\n");
             } else if(g_beep_active && !g_night_mode) {
+                uint32_t phase = elapsed % 400;
+                if(phase < 200)
+                    PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, true);
+                else
+                    PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
+            }
+        }
+        // Triple-match ring handling: 200ms on/off, 3 second timeout
+        if(g_triple_ringing) {
+            uint32_t elapsed = g_tick_ms - g_triple_start;
+            if(elapsed >= 3000) {
+                g_triple_ringing = false;
+                PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
+            } else if(!g_night_mode) {
                 uint32_t phase = elapsed % 400;
                 if(phase < 200)
                     PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, true);
@@ -1959,7 +2060,8 @@ int main(void) {
 
         // --- Beep timer check ---
         if(g_beep_end > 0 && g_tick_ms >= g_beep_end) {
-            BuzzerOff();
+            PWMOutputState(BUZZER_PWM_BASE, BUZZER_PWM_OUT_BIT, false);
+            if(!g_alarm_ringing) g_beep_active = false;  // don't silence alarm
             g_beep_end = 0;
         }
 
@@ -1990,16 +2092,14 @@ int main(void) {
             g_tx_cooldown = g_tick_ms + 150;
         }
 
-        // --- 1Hz event heartbeat ---
+        // --- 1Hz DISP event ---
         if((g_tick_ms - lastEvt) >= 1000 && (int32_t)(g_tick_ms - g_tx_cooldown) >= 0) {
             char evt[40];
             char d8[9];
             int i;
             uint8_t dpMask;
             uint8_t v;
-            uint8_t ledState;
             lastEvt = g_tick_ms;
-            // Build *EVT:DISP (8 chars + DP hex)
             dpMask = 0;
             for(i = 0; i < 8; i++) {
                 v = g_disp_buf[i];
@@ -2009,9 +2109,16 @@ int main(void) {
                 else d8[i] = '_';
             }
             d8[8] = '\0';
-            sprintf(evt, "*EVT:DISP %s %02X\r\n", d8, dpMask);
+            sprintf(evt, "*EVT:DISP %s %02X %02d %02d %02d\r\n", d8, dpMask,
+                    g_now.hour, g_now.minute, g_now.second);
             UART_Tx(evt);
-            // *EVT:LED heartbeat
+        }
+
+        // --- 4Hz LED event (independent of DISP, captures heartbeat transitions) ---
+        if((g_tick_ms - lastLedEvt) >= 250 && (int32_t)(g_tick_ms - g_tx_cooldown) >= 0) {
+            char evt[24];
+            uint8_t ledState;
+            lastLedEvt = g_tick_ms;
             ledState = 0;
             if((g_tick_ms % 1000) < 500) ledState |= 0x01;
             if(g_alarm_ringing && ((g_tick_ms % 400) < 200)) ledState |= 0x02;

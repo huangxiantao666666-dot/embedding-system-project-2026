@@ -1,0 +1,30 @@
+# Environment & secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.uvprojx
+*.uvoptx
+
+# Build outputs
+*.o
+*.d
+*.crf
+*.htm
+*.dep
+*.axf
+*.hex
+*.bin
+*.db
+
+# OS
+Thumbs.db
+.DS_Store

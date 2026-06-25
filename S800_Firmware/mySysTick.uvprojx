@@ -338,7 +338,7 @@
               <MiscControls></MiscControls>
               <Define>PART_TM4C1294NCPDT</Define>
               <Undefine></Undefine>
-              <IncludePath>C:\ti\TivaWare_C_Series-2.2.0.295;..\..\tm4c;..\..\tm4c\driverlib;..\..\tm4c\inc;..\..\tm4c\utils</IncludePath>
+              <IncludePath></IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -401,11 +401,6 @@
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\main.c</FilePath>
-            </File>
-            <File>
-              <FileName>uart.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>.\uart.h</FilePath>
             </File>
           </Files>
         </Group>

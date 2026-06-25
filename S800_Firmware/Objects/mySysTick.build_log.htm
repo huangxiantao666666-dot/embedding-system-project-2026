@@ -22,30 +22,32 @@ Dialog DLL:      TCM.DLL V1.36.2.0
  
 <h2>Project:</h2>
 D:\arm_compile\submission\S800_Firmware\mySysTick.uvprojx
-Project File Date:  06/06/2026
+Project File Date:  06/25/2026
 
 <h2>Output:</h2>
 *** Using Compiler 'V5.06 update 6 (build 750)', folder: 'D:\arm_compile\ARM\ARMCC\Bin'
 Build target 'Target 1'
 compiling main.c...
-main.c(358): warning:  #550-D: variable "rop"  was set but never used
+main.c(384): warning:  #550-D: variable "rop"  was set but never used
       uint8_t value, rop;
-main.c(1214): warning:  #69-D: integer conversion resulted in truncation
+main.c(623): warning:  #186-D: pointless comparison of unsigned integer with zero
+              if(g_edit.year >= 0 && g_edit.year <= 9999 &&
+main.c(1278): warning:  #69-D: integer conversion resulted in truncation
                   g_led_rx_timer = 300;  // Extended LED flash for weather sync
-main.c(1348): warning:  #188-D: enumerated type mixed with another type
+main.c(1412): warning:  #188-D: enumerated type mixed with another type
                           } else { g_disp_mode = (g_disp_mode + 1) % MODE_COUNT; }
-main.c(1777): warning:  #188-D: enumerated type mixed with another type
+main.c(1846): warning:  #188-D: enumerated type mixed with another type
                                   g_disp_mode = (g_disp_mode + 1) % MODE_COUNT;
-main.c(268): warning:  #550-D: variable "g_ntp_sync_time"  was set but never used
+main.c(294): warning:  #550-D: variable "g_ntp_sync_time"  was set but never used
   static uint32_t g_ntp_sync_time = 0;
-main.c(808): warning:  #177-D: function "CmdPrefix"  was declared but never referenced
+main.c(870): warning:  #177-D: function "CmdPrefix"  was declared but never referenced
   static bool CmdPrefix(const char* cmd, const char* prefix) {
-main.c(848): warning:  #177-D: function "Parse2Digit"  was declared but never referenced
+main.c(910): warning:  #177-D: function "Parse2Digit"  was declared but never referenced
   static uint8_t Parse2Digit(const char* s) {
-main.c: 7 warnings, 0 errors
+main.c: 8 warnings, 0 errors
 linking...
-Program Size: Code=17758 RO-data=1594 RW-data=132 ZI-data=932  
-".\Objects\mySysTick.axf" - 0 Error(s), 7 Warning(s).
+Program Size: Code=18542 RO-data=1594 RW-data=144 ZI-data=928  
+".\Objects\mySysTick.axf" - 0 Error(s), 8 Warning(s).
 
 <h2>Software Packages used:</h2>
 
@@ -68,7 +70,7 @@ Package Vendor: Keil
 <h2>Collection of Component Files used:</h2>
 
    * Component: ARM::CMSIS:CORE:5.2.0
-Build Time Elapsed:  00:00:00
+Build Time Elapsed:  00:00:05
 </pre>
 </body>
 </html>

@@ -8,19 +8,19 @@
 
 ### 1.1 文件结构总览
 
-main.c 约 1200 行，按功能分为以下层次：
+main.c 约 2140 行，按功能分为以下层次：
 
 | 行号范围 | 内容 |
 |----------|------|
 | 1-170 | 头文件、宏定义、全局变量、前向声明 |
-| 172-245 | 基础驱动层：I2C 读写、按键扫描、数码管扫描 |
-| 246-311 | 显示层：LoadTime/LoadDate/BuildDisplay/LED_Write |
-| 312-354 | 蜂鸣器驱动、时间计算（闰年/进位）、编辑状态机 |
-| 355-580 | 业务逻辑：TimeTick、编辑 Enter/Save/Shift/Add、BuildDisplay |
-| 581-710 | 串口通信：UART_Tx、NormalizeCmd、AbbrevMatch、ProcessCommand |
-| 712-1056 | 命令处理主入口 + 天气短显 + 实时同步 |
-| 1057-1195 | 硬件初始化：Clock/GPIO/I2C/UART/SysTick/BootAnimation |
-| 1164-1200 | 中断服务例程 + main() 主循环 |
+| 172-270 | 基础驱动层：I2C 读写、按键扫描、数码管扫描 |
+| 271-360 | 显示层：LoadTime/LoadDate/LoadDateShort/LoadAlarm/BuildDisplay/LED_Write |
+| 361-430 | 蜂鸣器驱动、时间计算（闰年/进位）、编辑状态机 |
+| 431-650 | 业务逻辑：TimeTick、编辑 Enter/Save/Shift/Add、BuildDisplay |
+| 651-780 | 串口通信：UART_Tx、NormalizeCmd、AbbrevMatch、SendImmediateDisp |
+| 781-1150 | 命令处理主入口 + 天气短显 + LED 独立事件 + 实时同步 |
+| 1151-2000 | 硬件初始化 + 各模式处理 + 主循环 |
+| 2001-2140 | 中断服务例程 + main() 主循环 |
 
 ### 1.2 核心数据结构
 
@@ -118,6 +118,39 @@ static void LoadTime(uint8_t* buf, DateTime* t) {
 ```
 
 **小数点跟随规则**: §5.4 要求 FORMAT RIGHT 时小数点位置跟随，即 SS.MM.HH 而非 S.S.M.M.H.H。代码通过在对应位置直接写入 `'.'` 字符实现。
+
+### 1.5.1 YY.MM.DD 短日期模式（LoadDateShort, 行 ~295）
+
+```c
+static void LoadDateShort(uint8_t* buf, DateTime* t) {
+    if(!g_reverse) {
+        buf[0] = (uint8_t)((t->year / 10) % 10);  // year 十位
+        buf[1] = (uint8_t)(t->year % 10);          // year 个位 + DP
+        buf[2] = t->month / 10;                    // month 十位
+        buf[3] = t->month % 10;                     // month 个位 + DP
+        buf[4] = t->day / 10;                       // day 十位
+        buf[5] = t->day % 10;                       // day 个位
+        buf[6] = 36;                                // blank
+        buf[7] = 36;                                // blank
+        buf[1] += 37;  // DP (37 = Seg7Font index offset for DP)
+        buf[3] += 37;
+    } else {
+        // RIGHT: reversed layout DD.MM.YY
+        buf[7] = (uint8_t)((t->year / 10) % 10);
+        buf[6] = (uint8_t)(t->year % 10);
+        // ... mirrored layout ...
+        buf[2] += 37;
+        buf[4] += 37;
+    }
+}
+```
+
+**DP 编码原理**: Seg7Font 数组的前 37 个元素（0-36）是标准字模，index 36 = 空格（全灭）。给基础 index 加上 37（即 `Seg7Font[index+37]`）就会点亮该位的 DP（小数点）同时保持原有段码。这是一种紧凑的编码技巧，避免了额外的 dp 位数组。
+
+**DISP 模式循环**（5 种）：
+```
+MODE_TIME → MODE_DATE_SHORT → MODE_DATE → MODE_ALARM → MODE_YEAR → MODE_TIME...
+```
 
 ### 1.6 编辑状态机（行 355-466）
 
@@ -267,21 +300,49 @@ static void SendImmediateDisp(void) {
 
 **g_tx_cooldown 机制**: 在 SendImmediateDisp 后设置 150ms 冷却，主循环中的 1Hz 心跳检测到冷却未结束时跳过本轮上报，避免重复发送。这样 PC 端接收到的 *EVT:DISP 频率保持合理。
 
-### 1.11 系统时基链
+### 1.11 系统时基链 + 实时同步
 
 ```
 20MHz 系统时钟 (PLL)
     ↓
-SysTick 1ms 中断 (SysTickIntHandler, 行 1164)
+SysTick 1ms 中断 (SysTickIntHandler)
     ↓ g_tick_ms++
 主循环每秒检测 g_tick_ms - g_last_tick >= 1000
     ↓
 TimeTick() → 秒+1 → 链式进位（分/时/日/月/年）
     ↓
+SendImmediateDisp() → 立即推送 *EVT:DISP（消除 PC 端 1s 同步延迟）
+    ↓
 BuildDisplay() → Show() → 更新数码管
     ↓
-发送 *EVT:DISP + *EVT:LED（1Hz 心跳）
+独立的 250ms 定时器 → 发送 *EVT:LED（4Hz，见 §1.12）
 ```
+
+**TimeTick 后立即推送**：原本 *EVT:DISP 在 1Hz 心跳块末尾发送，而 TimeTick 在块顶部执行时间进位，导致 PC 端显示滞后板端最多 1 秒。修复后 TimeTick 调用后立即 SendImmediateDisp()（带 150ms TX 冷却检查），消除同步延迟。
+
+### 1.12 LED 事件独立上报（4Hz）
+
+```c
+// DISP 事件：1Hz 心跳
+if((g_tick_ms - last1s) >= 1000) {
+    last1s = g_tick_ms;
+    TimeTick();
+    if((int32_t)(g_tick_ms - g_tx_cooldown) >= 0) {
+        SendImmediateDisp();
+    }
+}
+
+// LED 事件：独立 250ms 定时器（4Hz）
+if((g_tick_ms - lastLedEvt) >= 250) {
+    lastLedEvt = g_tick_ms;
+    // 构建 LED 状态字节并发送 *EVT:LED
+    uint8_t led = g_led_state;
+    // ...
+    UART_Tx("*EVT:LED %02X\r\n", led);
+}
+```
+
+**为什么 LED 需要 4Hz？** 心跳 LED（LED0）以 1Hz 翻转（500ms 亮/灭），如果按 1Hz 采样会导致奈奎斯特混叠——采样频率等于信号频率，恰好采到同一状态。4Hz 采样（周期 250ms）远高于 2Hz 的奈奎斯特下限，准确捕获心跳翻转。
 
 ---
 
@@ -443,10 +504,99 @@ CREATE TABLE events (
 - `get_recent(50)`: 最近 50 条 → 日志表格
 - `export_csv(path)`: 全量导出 CSV
 
-### 2.10 天气获取（E2, main.py _weather_fetch 方法）
+### 2.10 Agent 工具设计（core/agent.py）
+
+S800Agent 使用 LangGraph 的 `create_react_agent` 构建 ReAct (Reasoning + Acting) 循环：
+
+```python
+class S800Agent:
+    def __init__(self, send_command, trigger_ntp=None, trigger_weather=None):
+        # 从 .env 读取 DeepSeek API 配置
+        # 创建 ChatOpenAI LLM（指向 DeepSeek API）
+        # 创建 12 个 @tool 工具函数（闭包注入回调）
+        # create_react_agent(llm, tools, prompt=SYSTEM_PROMPT)
+```
+
+**工具函数闭包模式**（`_make_tools`）：
+```python
+def _make_tools(send_command, trigger_ntp, trigger_weather):
+    @tool
+    def set_time(hour: int, minute: int, second: int = 0) -> str:
+        """Set the S800 clock time. hour: 0-23, minute: 0-59, second: 0-59."""
+        # 参数验证 → *SET:TIME 命令 → 通过 send_command 闭包发送
+        cmd = f"*SET:TIME HOUR MIN SEC {hour:02d} {minute:02d} {second:02d}\r\n"
+        send_command(cmd)
+        return f"Time set to {hour:02d}:{minute:02d}:{second:02d}"
+    # ... 其余 11 个工具函数 ...
+    return [set_time, set_date, ..., beep]
+```
+
+**fetch_weather 工具**（同步 HTTP，在 Agent 线程中执行）：
+```python
+@tool
+def fetch_weather() -> str:
+    resp = requests.get("https://wttr.in/Shanghai?format=%C+%t",
+                         headers={"User-Agent": "S800-Clock/1.0"}, timeout=5)
+    # 解析天气类型 → SUN/CLD/RAI/SNO/FOG/OVC
+    # 提取温度数值
+    send_command(f"*SET:WEA {temp} {wtype}\r\n")
+    return f"Shanghai weather: {wtype} {temp}°C (raw: {raw})"
+```
+
+**beep 工具**（控制蜂鸣器时长）：
+```python
+@tool
+def beep(duration_ms: int = 200) -> str:
+    if not (10 <= duration_ms <= 5000):
+        return "Error: duration must be 10-5000 ms"
+    send_command(f"*SET:BEEP {duration_ms}\r\n")
+    return f"Buzzer sounded for {duration_ms}ms"
+```
+
+**query_with_trace 方法**：运行完整 ReAct 循环，返回结构化 trace 列表供 UI 渲染：
+```python
+def query_with_trace(self, text: str):
+    result = self._agent.invoke(
+        {"messages": [{"role": "user", "content": text}]})
+    # 遍历 messages：提取 thinking / tool_call / tool_result / response
+    trace = []
+    for msg in result["messages"]:
+        if msg.type == "ai":
+            if msg.tool_calls:
+                trace.append(("thinking", msg.content))
+                for tc in msg.tool_calls:
+                    trace.append(("tool_call", (tc["name"], tc["args"])))
+            elif msg.content:
+                final_text = msg.content
+        elif msg.type == "tool":
+            trace.append(("tool_result", (msg.name, str(msg.content))))
+    trace.append(("response", final_text))
+    return trace
+```
+
+### 2.11 Agent 聊天面板（ui/agent_panel.py）
+
+聊天式 UI 组件，包含消息区域（QScrollArea）和输入区域（QLineEdit + Send 按钮）。
+
+**_WrapLabel 类**：自定义 QLabel，覆写 `sizeHint()` 和 `minimumSizeHint()` 返回 `QSize(0, height)`，强制布局引擎使用可用宽度计算 word-wrap 高度。解决了 QScrollArea 中 QLabel 不自动换行的经典 PyQt5 问题。
+
+**消息气泡类型**：
+| 类型 | 颜色 | 用途 |
+|------|------|------|
+| 系统消息 | 灰色 #F0F0F0 | 连接状态、使用提示 |
+| 用户消息 | 蓝色 #0078D7 | 用户输入的命令文本 |
+| Agent 回复 | 绿色 #E8F5E9 | LLM 最终文本回复 |
+| 错误消息 | 红色 #FFEBEE | API 错误、网络异常 |
+| 思考过程 | 黄色 #FFF8E1 | LLM 推理过程（thinking trace） |
+| 工具调用 | 蓝色 #E3F2FD | 执行的工具名 + 参数 |
+| 工具结果 | 灰色 #F3F3F3 | 工具返回值（缩进显示） |
+
+**_AgentThread**：继承 QThread，在后台线程运行 `query_with_trace()`，完成后通过 `result_ready` 信号返回结构化 trace，UI 线程逐条渲染消息气泡。Send 按钮和输入框在线程运行期间禁用（防止并发请求）。
+
+### 2.12 天气获取（E2, main.py _weather_fetch 方法）
 
 ```
-wttr.in API (https://wttr.in/Beijing?format=%C+%t)
+wttr.in API (https://wttr.in/Shanghai?format=%C+%t)
     ↓ 返回 "Sunny +25°C"
     ↓ 解析: 天气状况 + 温度
     ↓ 映射: Sunny→SUNNY, Cloudy→CLOUD, Rain→RAINY, Snow→SNOW, Wind→WINDY

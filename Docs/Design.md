@@ -123,7 +123,51 @@ if(g_key_down_ticks[2] >= 300) {  // 按住 300ms 后
 - 至少保留 3 个大写字母以保证足够的区分度
 - 最简缩写需要用户能猜出来（`*SET:FOR L` 自然联想到 FORMAT LEFT）
 
-### 2.7 NIGHT 模式设计
+### 2.7 显示模式切换（5 种）
+
+**决策**：DISP 键循环切换 5 种显示模式：TIME → DATE_SHORT → DATE → ALARM → YEAR。
+
+```
+typedef enum {
+    MODE_TIME = 0,       // HH.MM.SS
+    MODE_DATE_SHORT,     // YY.MM.DD (position 6-7 blank, DP after year+month)
+    MODE_DATE,           // YYYY.MM.DD
+    MODE_ALARM,          // HH.MM.SS (alarm time)
+    MODE_YEAR,           // YYYY (positions 4-7 blank)
+    MODE_COUNT
+} DisplayMode;
+```
+
+**YY.MM.DD 短日期格式**：仅使用前 6 位（position 0-5 显示 YY.MM.DD，6-7 熄灭），小数点分隔年月和月日。在 FORMAT RIGHT 模式下自动逆序（DD.MM.YY）。
+
+### 2.8 LED 事件上报频率设计
+
+**决策**：LED 事件与 DISP 事件解耦，使用独立的 250ms（4Hz）定时器。
+
+**问题背景**：
+- 心跳 LED（LED0）以 1Hz 频率翻转（500ms 亮/灭）
+- LED 事件原本跟随 1Hz DISP 心跳上报
+- 奈奎斯特采样定理：1Hz 采样频率不足以捕获 1Hz 的 LED 翻转
+- 结果：PC 端 LED 心跳显示几乎静止
+
+**修复**：
+```c
+// 独立的 LED 事件定时器（250ms / 4Hz）
+if((g_tick_ms - lastLedEvt) >= 250) {
+    lastLedEvt = g_tick_ms;
+    UART_Tx("*EVT:LED ...");
+}
+// DISP 仍保持 1Hz 心跳
+if((g_tick_ms - last1s) >= 1000) {
+    last1s = g_tick_ms;
+    TimeTick();
+    SendImmediateDisp();
+}
+```
+
+4Hz 采样率满足奈奎斯特准则（≥2× 信号频率），确保心跳 LED 翻转状态被准确捕获。
+
+### 2.9 NIGHT 模式设计
 
 **决策**：板端存储 NIGHT 状态，LED 和显示在渲染层面处理抑制。
 
@@ -233,6 +277,53 @@ subprocess.Popen 启动独立的 PowerShell 进程（完全隔离）
 - 数据精度有限（仅天气状况+温度）
 - 5 秒超时可能导致用户体验略差
 
+### 3.8 AI Agent 设计
+
+**决策**：LangGraph ReAct Agent + DeepSeek LLM，工具函数闭包回调 MainWindow。
+
+**架构**：
+```
+用户输入文本（聊天面板）
+    ↓
+S800Agent.query_with_trace(
+    {"messages": [{"role": "user", "content": text}]})
+    ↓
+LangGraph ReAct Agent（DeepSeek LLM + 12 个工具函数）
+    ↓
+工具函数调用 MainWindow._send_command() / _ntp_sync() / _weather_fetch()
+    ↓
+返回 trace: [(thinking, tool_call, tool_result)*, response]
+    ↓
+AgentPanel._on_result 逐条渲染消息气泡
+```
+
+**工具函数设计**：12 个 `@tool` 函数通过 `_make_tools(send_command, trigger_ntp, trigger_weather)` 闭包注入，覆盖全部串口协议命令：
+- **时基操作**: set_time, set_date, set_alarm
+- **显示控制**: set_display, set_format, set_mode, set_message
+- **按键模拟**: press_key（10 个有效键名）
+- **网络功能**: sync_ntp（触发 PC 端 NTP 同步），fetch_weather（HTTP 请求 wttr.in → *SET:WEA）
+- **系统控制**: reset_board, ping_board, beep（10-5000ms 蜂鸣）
+
+**为什么用闭包而非全局变量？** 工具函数需要调用 MainWindow 的串口发送方法。如果用全局变量，测试和多窗口场景会出问题。闭包在 `S800Agent.__init__` 时捕获回调引用，线程安全且可注入 mock。
+
+**为什么 fetch_weather 和 sync_ntp 不直接在板端实现？** 板端 Tiva TM4C1294 无网络能力。PC 作为网关，Agent 工具触发 PC 端 HTTP/NTP 请求，结果通过现有串口协议下发到板端。
+
+**线程模型**：`_AgentThread(QThread)` 在后台线程运行 `query_with_trace()`（包含同步 HTTP 调用），完成后通过 `pyqtSignal` 跨线程返回 trace 到 UI 线程，保证 GUI 不阻塞。
+
+**SYSTEM_PROMPT 设计**：约 60 行系统提示词，包含完整命令参考、板端按键布局、中文应答约定（用户用中文则用中文回复），指导 LLM 正确选择工具。
+
+**决策**：wttr.in（而非 OpenWeatherMap 等商业 API）。
+
+**理由**：
+- 免费、无需 API Key（消除密钥管理和泄漏风险）
+- 响应格式简洁（`?format=%C+%t` 直接返回 "Sunny +25°C"）
+- 不需要处理 JSON 反序列化、认证头等
+
+**代价**：
+- 无 SLA 保证（偶尔响应慢或不可用）
+- 数据精度有限（仅天气状况+温度）
+- 5 秒超时可能导致用户体验略差
+
 ---
 
 ## 4. 协议设计决策
@@ -291,9 +382,16 @@ subprocess.Popen 启动独立的 PowerShell 进程（完全隔离）
 
 **核心问题**：不使用光敏传感器，如何感知昼夜？
 
-**方案**：预置北京每月日出日落近似时间表，PC 定时检查并下发 *SET:MODE 命令。
+**方案**：使用 `astral` 天文库，根据上海经纬度（31.23°N, 121.47°E）精确计算当日日出日落时间。PC 端每 60 秒检查一次，自动下发 *SET:MODE DAY/NIGHT 命令。
+
+**为何用 astral 而非硬编码月表？**
+- 日出日落时间每天偏移 1-2 分钟，月粒度表误差可达 ±30 分钟
+- astral 是纯 Python 实现，零系统依赖
+- 一行代码即可获取某天日出日落：`sun(city.observer, date=date.today())`
 
 **为何不内置到板端？** 板端没有实时时钟备份（断电后时间丢失），日期不可信。PC 端有正确的系统时间，判断更准确。
+
+**编辑模式保护**：板端编辑期间自动暂停昼夜切换，避免模式切换干扰编辑状态机。
 
 ### 5.4 E4: 数据可视化
 
@@ -339,10 +437,10 @@ subprocess.Popen 启动独立的 PowerShell 进程（完全隔离）
 | 局限 | 原因 | 改进方向 |
 |------|------|----------|
 | 仅 Windows 语音 | SAPI5 为 Windows 专有 | Linux 可用 espeak，macOS 用 say |
-| 天气仅北京 | wttr.in 参数硬编码 | 增加城市选择/自动 IP 定位 |
-| 昼夜间切换粗糙 | 月粒度日出日落表 | 使用 astral 库精确到天 |
+| 天气仅上海 | wttr.in 参数硬编码 | 增加城市选择/自动 IP 定位 |
 | 无远程访问 | 本地 PyQt5 应用 | WebSocket + Web 前端实现远程监控 |
 | PowerShell 进程开销 | 每次语音都启动进程 | 用单例模式维护一个常驻进程 |
+| Agent 依赖网络 | DeepSeek API 需联网 | 可切换本地 LLM（Ollama 等） |
 
 ---
 

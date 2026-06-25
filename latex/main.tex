@@ -1,0 +1,340 @@
+% S800 智能联网时钟系统 — 实验报告
+\documentclass[UTF8, zihao=-4]{ctexart}
+
+% ==================== 导言区 ====================
+\usepackage[top=2.5cm, bottom=2.5cm, left=2.5cm, right=2.5cm]{geometry}
+\usepackage{setspace}
+\onehalfspacing
+\usepackage{graphicx}
+\graphicspath{{./figures/}}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath, amssymb}
+\usepackage{xcolor}
+\usepackage[colorlinks, linkcolor=blue, citecolor=blue, urlcolor=blue]{hyperref}
+\usepackage{listings}
+\usepackage{courier}
+
+\lstset{
+    basicstyle=\footnotesize\ttfamily,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray!50!black},
+    stringstyle=\color{red!70!black},
+    tabsize=2,
+    aboveskip=6pt,
+    belowskip=6pt,
+    language=C,
+    morekeywords={bool,uint8_t,int32_t,DateTime,DisplayMode,SysState},
+}
+
+\begin{document}
+
+% ==================== 封面 ====================
+\begin{titlepage}
+    \centering
+    \vspace*{2cm}
+    {\Huge\bfseries S800 智能联网时钟系统 \par}
+    \vspace{0.5cm}
+    {\Large 实验报告 \par}
+    \vspace{1.5cm}
+    {\large
+    \begin{tabular}{rl}
+        \textbf{课程} & 嵌入式系统设计 \\
+        \textbf{姓名} & 黄贤涛 \\
+        \textbf{学号} & 523150910054 \\
+        \textbf{日期} & 2026年6月25日 \\
+    \end{tabular}\par}
+    \vspace{1.5cm}
+    {\large
+    \textbf{摘要}
+
+    本项目设计并实现了一套智能联网时钟系统，由 S800 板端（TI Tiva TM4C1294）和 PC 上位机（Python + PyQt5）协同工作。板端独立运行时钟、闹钟、按键编辑和流水显示；PC 端提供数字孪生镜像、NTP 网络对时、天气获取、自动昼夜切换以及基于大语言模型的自然语言控制 Agent。板端通过 UART 串口与 PC 双向通信，协议支持缩写匹配和大小写容错。\par}
+    \vfill
+    {\large \today}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ==================== 1. 引言 ====================
+\section{引言}
+
+\subsection{项目背景}
+
+S800 智能联网时钟系统是本课程的大作业项目，以 TI Tiva TM4C1294 微控制器为核心，构建数字时钟并通过 UART 串口与 PC 上位机通信，实现远程控制和数据交互。
+
+系统采用\textbf{板端主控 + PC 镜像代理}的非对称架构：板端可独立完成全部时钟功能，PC 连接后提供网络对时、天气预报、语音播报、AI 自然语言控制等增强功能。
+
+\subsection{开发环境}
+
+\begin{table}[htbp]
+    \centering
+    \caption{开发环境}
+    \begin{tabular}{@{}lll@{}}
+        \toprule
+        \textbf{类别} & \textbf{工具/平台} & \textbf{说明} \\
+        \midrule
+        板端 IDE   & Keil MDK-ARM 5.x & ARMCC 5.x, C90 标准 \\
+        目标芯片   & TI Tiva TM4C1294NCPDT & Cortex-M4F, 120MHz \\
+        PC 语言    & Python 3.8+ & PyQt5 + pyserial + langgraph \\
+        串口通信   & USB 虚拟串口 & 115200 baud, 8N1 \\
+        AI 模型    & DeepSeek (deepseek-chat) & LangGraph ReAct Agent \\
+        语音引擎   & Windows SAPI5 & PowerShell 子进程调用 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ==================== 2. 系统总体架构 ====================
+\section{系统总体架构}
+
+系统由\textbf{S800 板端固件}（C 语言，$\sim$2140 行）和\textbf{PC 上位机}（Python，$\sim$1500 行）两部分组成。板端通过 I2C 驱动 8 位数码管和 8 个 LED，通过 UART 与 PC 通信。PC 端提供数字孪生镜像面板、控制面板、AI 聊天面板、语音播报等功能。
+
+板端与 PC 之间通过基于 ASCII 的\textbf{文本串口协议}进行双向通信，协议特性包括：大小写不敏感、空格容错、缩写支持（大写字母必输、小写字母可省略）、\texttt{\textbackslash r/\textbackslash n/\textbackslash r\textbackslash n} 三种行结束符兼容。
+
+% ==================== 3. 板端固件设计 ====================
+\section{板端固件设计}
+
+\subsection{系统时基与主循环}
+
+板端使用 SysTick 定时器产生 1ms 中断作为全局时基，通过主循环轮询实现秒级走时和事件处理：
+
+\begin{lstlisting}[caption={主循环核心逻辑 (main.c)}]
+while (1) {
+    Show(g_disp_buf);                       // 数码管扫描
+    ReadKeys(); ReadGpioButtons();          // 按键扫描
+    if ((g_tick_ms - last1s) >= 1000) {     // 1 秒走时
+        last1s = g_tick_ms;
+        TimeTick();
+        SendImmediateDisp();                // 立即推送，消除同步延迟
+    }
+    if ((g_tick_ms - lastLedEvt) >= 250) {  // LED 4Hz 独立上报
+        lastLedEvt = g_tick_ms; SendLedEvent(); }
+    CheckAlarm();                           // 闹钟检测
+    if (g_rx_ready) {                       // 串口命令处理
+        ProcessCommand(g_rx_buf); g_rx_ready = false; }
+}
+\end{lstlisting}
+
+\subsection{显示模式切换}
+
+按 DISP 键可在 5 种模式间循环：时间 (HH.MM.SS) $\rightarrow$ 短日期 (YY.MM.DD) $\rightarrow$ 完整日期 (YYYY.MM.DD) $\rightarrow$ 闹钟 (HH.MM.SS) $\rightarrow$ 年份 (YYYY)。
+
+\begin{lstlisting}[caption={DisplayMode 枚举与 LoadDateShort (main.c)}]
+typedef enum {
+    MODE_TIME = 0, MODE_DATE_SHORT, MODE_DATE,
+    MODE_ALARM, MODE_YEAR, MODE_COUNT
+} DisplayMode;
+
+static void LoadDateShort(uint8_t* buf, DateTime* t) {
+    if (!g_reverse) {
+        buf[0] = (uint8_t)((t->year / 10) % 10);
+        buf[1] = (uint8_t)(t->year % 10) + 37;    // +37 = DP on
+        buf[2] = t->month / 10;
+        buf[3] = t->month % 10 + 37;
+        buf[4] = t->day / 10;
+        buf[5] = t->day % 10;
+        buf[6] = 36; buf[7] = 36;                 // blank
+    } else { /* RIGHT: DD.MM.YY 逆序 */ }
+}
+\end{lstlisting}
+
+DP 编码技巧：Seg7Font 数组前 37 个元素为标准字模（index 36 = 空格），index 加 37 后指向同形带小数点的字模，以单字节编码实现段码+DP 的组合。
+
+\subsection{按键编辑状态机}
+
+\begin{table}[htbp]
+    \centering
+    \caption{按键编辑状态转换表}
+    \begin{tabular}{@{}c c c c@{}}
+        \toprule
+        \textbf{当前状态} & \textbf{FUNC 短按} & \textbf{FUNC 长按/SAVE} & \textbf{5秒超时} \\
+        \midrule
+        SYS\_NORMAL     & $\rightarrow$ 编辑日期  & ---         & --- \\
+        编辑日期         & $\rightarrow$ 编辑时间  & 保存并退出   & 自动退出 \\
+        编辑时间         & $\rightarrow$ 编辑闹钟  & 保存并退出   & 自动退出 \\
+        编辑闹钟         & $\rightarrow$ 正常      & 保存并退出   & 自动退出 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+编辑闪烁通过 250ms 周期翻转实现：\texttt{blink = (g\_tick\_ms / 250) \% 2}，偶数周期当前字段置空格，奇数周期恢复。ADD 长按连加初始延迟 300ms 后每 200ms 重复（$\ge$5Hz）。
+
+\subsection{串口协议与缩写匹配}
+
+命令解析采用两级架构：第一级在去空格前处理需保留空格的命令（\texttt{*SET:DATE}、\texttt{*SET:MSG} 等含参数命令）；第二级在 NormalizeCmd（去空格+转大写）后匹配简单命令。
+
+\textbf{缩写匹配算法}（受 Git/Cisco IOS 启发）——大写字母必输、小写字母可省略：
+
+\begin{lstlisting}[caption={AbbrevMatch 算法 (main.c)}]
+static int AbbrevMatch(const char* input, const char* template) {
+    int i = 0, t = 0;
+    while (template[t]) {
+        if (isupper(template[t])) {
+            if (toupper(input[i]) != template[t]) return 0;
+            i++;
+        } else {
+            if (toupper(input[i]) == toupper(template[t])) i++;
+        }
+        t++;
+    }
+    return (input[i] == '\0' || input[i] == ' ') ? i : 0;
+}
+\end{lstlisting}
+
+示例：模板 \texttt{*SET:FORmat} 中 FOR 大写必输，mat 小写可省略。\texttt{*SET:FOR L} 等同于 \texttt{*SET:FORMAT LEFT}，\texttt{*SET:F L} 不匹配。
+
+\subsection{LED 事件 4Hz 独立上报}
+
+LED 状态最初与 DISP 共用 1Hz 定时器，但心跳 LED 以 1Hz 翻转（500ms 亮/灭）。根据奈奎斯特采样定理，1Hz 采样无法捕获 1Hz 信号，导致 PC 端心跳显示静止。修复：将 LED 事件独立为 250ms（4Hz）定时器，$f_s = 4\text{Hz} > 2f_{signal} = 2\text{Hz}$，准确捕获翻转。
+
+% ==================== 4. PC 上位机设计 ====================
+\section{PC 上位机设计}
+
+\subsection{数字孪生与串口 I/O}
+
+数字孪生面板 1:1 镜像板端：8 位 7 段数码管（QPainter 多边形绘制）、8 个 LED（QRadialGradient 发光效果）、10 个虚拟按键（K1--K8 + USER1/USER2）。字模表与板端 Seg7Font 完全一致，确保渲染输出逐位对应。
+
+串口 I/O 使用 QThread 后台线程 3ms 轮询：115200 baud 下每字节约 87$\mu$s，3ms 最多累积 $\sim$35 字节，远小于 64 字节行缓冲。发送端使用 \texttt{queue.Queue} 实现线程安全的生产者-消费者模式。同步采用\textbf{增量推送 + 1Hz 全量心跳}：状态变化时立即 \texttt{SendImmediateDisp()}，每秒全量心跳兜底。
+
+\subsection{AI Agent 自然语言控制}
+
+作为核心创新功能，Agent 允许用户用自然语言控制 S800，例如"把时间设为下午 3 点"、"同步 NTP 时间"、"响 500ms 蜂鸣"。
+
+基于 LangGraph \texttt{create\_react\_agent} 构建 ReAct 循环：
+
+\begin{lstlisting}[language=Python, caption={S800Agent 架构 (core/agent.py)}]
+class S800Agent:
+    def __init__(self, send_command, trigger_ntp, trigger_weather):
+        self._llm = ChatOpenAI(model="deepseek-chat",
+            openai_api_base="https://api.deepseek.com/v1",
+            temperature=0.3, max_tokens=1024)
+        tools = _make_tools(send_command, trigger_ntp, trigger_weather)
+        self._agent = create_react_agent(self._llm, tools, prompt=SYSTEM_PROMPT)
+\end{lstlisting}
+
+Agent 拥有 12 个工具函数，通过闭包注入 MainWindow 回调：
+
+\begin{lstlisting}[language=Python, caption={工具函数（闭包注入） (core/agent.py)}]
+def _make_tools(send_command, trigger_ntp, trigger_weather):
+    @tool
+    def beep(duration_ms: int = 200) -> str:
+        """Sound the S800 buzzer. duration_ms: 10-5000."""
+        send_command(f"*SET:BEEP {duration_ms}\r\n")
+        return f"Buzzer sounded for {duration_ms}ms"
+
+    @tool
+    def fetch_weather() -> str:
+        """Fetch live Shanghai weather from wttr.in."""
+        resp = requests.get("https://wttr.in/Shanghai?format=%C+%t", timeout=5)
+        # 解析天气 → *SET:WEA 下发到板端
+        return f"Shanghai weather: {wtype} {temp}°C"
+    # ... set_time, set_date, set_alarm, set_display, set_format,
+    #     set_mode, set_message, press_key, sync_ntp, reset_board,
+    #     ping_board 共 12 个工具
+    return [set_time, ..., beep, fetch_weather]
+\end{lstlisting}
+
+\textbf{为什么用闭包注入？} 工具函数需调用 MainWindow 的串口方法，闭包在初始化时捕获回调引用，避免全局变量，支持依赖注入和测试 mock。
+
+\textbf{线程模型：} \texttt{\_AgentThread(QThread)} 后台运行 \texttt{query\_with\_trace()}（含同步 HTTP 调用），完成后通过 \texttt{pyqtSignal} 跨线程返回结构化 trace（thinking $\rightarrow$ tool\_call $\rightarrow$ tool\_result $\rightarrow$ response），UI 线程逐条渲染消息气泡，GUI 不阻塞。
+
+\subsection{语音引擎}
+
+使用 Windows SAPI5 TTS 通过 PowerShell 子进程实现，规避 pyttsx3 的 COM 线程亲和性问题：
+
+\begin{lstlisting}[language=Python, caption={VoiceEngine (core/voice\_engine.py)}]
+def speak(self, text):
+    safe = text.replace("'", "''")
+    ps = ("Add-Type -AssemblyName System.Speech;"
+          "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+          f"$s.Speak('{safe}')")
+    subprocess.Popen(['powershell', '-Command', ps],
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+\end{lstlisting}
+
+触发场景：(1) 整点报时——检测 \texttt{*EVT:DISP} 中 mm=00, ss=00 时播报；(2) 闹钟播报——检测 \texttt{*EVT:ALARM} 事件。通过 \texttt{\_last\_announced\_hour} 防同一小时重复。
+
+% ==================== 5. 扩展功能 ====================
+\section{扩展功能}
+
+\subsection{E1: NTP 网络对时}
+
+板端无网络能力，PC 充当网关。使用 \texttt{ntplib} 从 NTP 服务器获取 UTC 时间戳，转北京时间（UTC+8）后通过 \texttt{*SET:DATE} + \texttt{*SET:TIME} 下发。实现回退链机制（aliyun $\rightarrow$ cn.pool $\rightarrow$ pool.ntp $\rightarrow$ windows），单服务器超时 1.5s，全链 8s 超时。后台 QThread 执行，信号返回主线程处理，确保线程安全。
+
+\subsection{E2: 天气获取}
+
+通过 \texttt{wttr.in} 免费 API（无需 Key）获取上海天气，解析为 5 种关键词（SUN/CLD/RAI/SNO/FOG），配合温度值通过 \texttt{*SET:WEA} 下发。板端 LED 编码：LED5 = 数据已接收、LED6 = 雨雪预警、LED7 = 高温预警（$>$30°C）。USER2 手动触发显示，不自动弹出干扰正常使用。
+
+\subsection{E3: 自动昼夜模式}
+
+使用 \texttt{astral} 天文库根据上海经纬度精确计算日出日落时间，每 60 秒检查并自动发送 \texttt{*SET:MODE DAY/NIGHT}。NIGHT 模式下板端仅显示前 4 位（HH.MM）+ 心跳 LED，闹钟静音。编辑期间自动暂停切换。
+
+\subsection{E4: 数据可视化}
+
+SQLite 持久化事件日志（alarm/timesync/connection/weather），Matplotlib 柱状图展示闹钟按小时分布，支持 CSV 全量导出。
+
+% ==================== 6. 串口协议 ====================
+\section{串口通信协议}
+
+所有命令和事件以 ASCII 文本通过 UART (115200, 8N1) 传输，以 \texttt{\textbackslash r\textbackslash n} 结尾。
+
+\begin{table}[htbp]
+    \centering
+    \caption{串口协议命令速查}
+    \begin{tabular}{@{}l l l@{}}
+        \toprule
+        \textbf{方向} & \textbf{命令/事件} & \textbf{说明} \\
+        \midrule
+        PC $\rightarrow$ 板 & \texttt{*SET:TIME HOUR MIN SEC h m s} & 设置时间 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:DATE YEAR MONTH DATE y m d} & 设置日期 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:ALARM HOUR MIN SEC h m s} & 设置闹钟 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:DISPLAY ON|OFF} & 显示开关 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:FORMAT LEFT|RIGHT} & 镜像/正常 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:MODE DAY|NIGHT} & 亮度模式 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:MSG <text>} & 滚动消息 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:KEY <name>} & 模拟按键（10键） \\
+        PC $\rightarrow$ 板 & \texttt{*SET:BEEP <10-5000>} & 蜂鸣器控制 \\
+        PC $\rightarrow$ 板 & \texttt{*SET:WEA <temp> <type>} & 天气数据 \\
+        PC $\rightarrow$ 板 & \texttt{*PING / *RST} & 心跳/复位 \\
+        板 $\rightarrow$ PC & \texttt{*EVT:DISP <8chars> <dpHex>} & 显示上报（1Hz） \\
+        板 $\rightarrow$ PC & \texttt{*EVT:LED <hex>} & LED 上报（4Hz） \\
+        板 $\rightarrow$ PC & \texttt{*EVT:KEY <name> / *EVT:ALARM} & 按键/闹钟事件 \\
+        板 $\rightarrow$ PC & \texttt{*PONG <uptime> / OK / ERROR} & 应答 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+协议容错规则：(1) 大小写不敏感（NormalizeCmd 自动转大写）；(2) 空格容错（连续空格/Tab 均滤除）；(3) 缩写支持（AbbrevMatch，大写必输小写可省略）；(4) 行结束符兼容。
+
+% ==================== 7. 总结 ====================
+\section{总结与展望}
+
+\subsection{工作总结}
+
+本项目成功实现了一套完整的智能联网时钟系统：
+
+\begin{enumerate}
+    \item \textbf{板端固件}（2140 行 C 代码）：时间走时、5 种显示模式、按键编辑状态机（长按连加）、闹钟（节奏式响铃 + 10 秒自动停止）、流水显示、完整串口协议栈。
+    \item \textbf{PC 数字孪生}（1500+ 行 Python 代码）：1:1 镜像面板、可视化控制面板、AI 自然语言 Agent（12 个工具函数）、离线 TTS 语音引擎、SQLite 数据可视化。
+    \item \textbf{扩展功能}：NTP 网络对时（回退链）、天气获取（wttr.in）、自动昼夜切换（astral）、数据统计导出。
+    \item \textbf{通信协议}：支持缩写匹配、大小写容错、空格容错的文本协议。
+\end{enumerate}
+
+\subsection{技术亮点}
+
+\begin{itemize}
+    \item \textbf{缩写匹配算法}：受 Git/Cisco IOS 启发，通过大小写混合模板实现灵活的命令缩写，例 \texttt{*SET:FORmat} 允许 \texttt{*SET:FOR}。
+    \item \textbf{LED 4Hz 采样}：应用奈奎斯特定理将 LED 上报频率从 1Hz 提升至 4Hz，解决心跳 LED 显示静止问题。
+    \item \textbf{闭包注入模式}：Agent 工具通过闭包捕获回调，避免全局变量，支持依赖注入。
+    \item \textbf{PowerShell 子进程 TTS}：绕过 pyttsx3 COM 线程冲突，利用 Windows 内置 SAPI5 引擎，零额外依赖。
+\end{itemize}
+
+\subsection{改进方向}
+
+板端增加 RTC 备份电池解决断电丢时间；PC 端支持 Linux/macOS 语音引擎实现跨平台；Agent 适配本地 LLM (Ollama) 消除网络依赖；增加 WebSocket 前端实现远程监控。
+
+\end{document}
