@@ -497,12 +497,14 @@ class MainWindow(QMainWindow):
                     m = data.get('minute')
                     s = data.get('second')
                     if h is not None and m is not None and s is not None:
-                        if m == 0 and s == 0 and h != self._last_announced_hour:
+                        self._get_info_panel.set_time(h, m, s)
+                        self._auto_dn_check(board_h=h, board_m=m)
+                        # Hourly chime: use s<=2 window so a single suppressed DISP
+                        # (board cooldown) doesn't skip the hour boundary entirely.
+                        if m == 0 and s <= 2 and h != self._last_announced_hour:
                             self._last_announced_hour = h
                             self._log_widget.append_info(f"Hourly chime: {h}:00")
                             self._voice_engine.speak(f"现在是上海时间{h}点整")
-                        self._auto_dn_check(board_h=h, board_m=m)
-                        self._get_info_panel.set_time(h, m, s)
             elif cat == 'LED':
                 self._mirror_panel.update_leds(data if isinstance(data, int) else 0)
             elif cat == 'MODE':

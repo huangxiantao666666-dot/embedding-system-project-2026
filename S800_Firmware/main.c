@@ -739,27 +739,36 @@ static void BuildDisplay(void) {
         else                           LoadTime(g_disp_buf, t);
 
         // Blink current field (g_blink_on toggled by main loop)
+        // Positions depend on g_reverse — LoadTime/LoadDate swap layout:
+        //   Normal TIME: H[0,1] M[2,3] S[4,5]   → Reverse: H[7,6] M[5,4] S[3,2]
+        //   Normal DATE: Y[0..3] M[4,5] D[6,7]   → Reverse: Y[7..4] M[3,2] D[1,0]
         if(g_blink_on) {
             switch(g_edit_field) {
                 case FIELD_HOUR:
                     if(g_state == STATE_EDIT_DATE) {
-                        g_disp_buf[0]=g_disp_buf[1]=g_disp_buf[2]=g_disp_buf[3]=36;
+                        if(!g_reverse) { g_disp_buf[0]=g_disp_buf[1]=g_disp_buf[2]=g_disp_buf[3]=36; }
+                        else           { g_disp_buf[7]=g_disp_buf[6]=g_disp_buf[5]=g_disp_buf[4]=36; }
                     } else {
-                        g_disp_buf[0]=g_disp_buf[1]=36;
+                        if(!g_reverse) { g_disp_buf[0]=g_disp_buf[1]=36; }
+                        else           { g_disp_buf[7]=g_disp_buf[6]=36; }
                     }
                     break;
                 case FIELD_MINUTE:
                     if(g_state == STATE_EDIT_DATE) {
-                        g_disp_buf[4]=g_disp_buf[5]=36;
+                        if(!g_reverse) { g_disp_buf[4]=g_disp_buf[5]=36; }
+                        else           { g_disp_buf[3]=g_disp_buf[2]=36; }
                     } else {
-                        g_disp_buf[2]=g_disp_buf[3]=36;
+                        if(!g_reverse) { g_disp_buf[2]=g_disp_buf[3]=36; }
+                        else           { g_disp_buf[5]=g_disp_buf[4]=36; }
                     }
                     break;
                 case FIELD_SECOND:
                     if(g_state == STATE_EDIT_DATE) {
-                        g_disp_buf[6]=g_disp_buf[7]=36;
+                        if(!g_reverse) { g_disp_buf[6]=g_disp_buf[7]=36; }
+                        else           { g_disp_buf[1]=g_disp_buf[0]=36; }
                     } else {
-                        g_disp_buf[4]=g_disp_buf[5]=36;
+                        if(!g_reverse) { g_disp_buf[4]=g_disp_buf[5]=36; }
+                        else           { g_disp_buf[3]=g_disp_buf[2]=36; }
                     }
                     break;
             }
@@ -1034,7 +1043,7 @@ static void ShowWeather(void) {
         g_scroll_msg[pos] = '\0';
         g_scroll_len = (uint8_t)pos;
     }
-    g_scroll_pos = 0;
+    g_scroll_pos = g_reverse ? (uint8_t)(g_scroll_len - 1) : 0;
     g_scroll_wrap_count = 0;
     g_scroll_active = true;
     g_scroll_next = g_tick_ms;
@@ -1064,7 +1073,7 @@ static void ProcessCommand(char* cmd) {
             }
             g_scroll_msg[len] = '\0';
             g_scroll_len = len;
-            g_scroll_pos = 0;
+            g_scroll_pos = g_reverse ? (uint8_t)(len - 1) : 0;
             g_scroll_wrap_count = 0;
             g_scroll_active = (len > 0);
             g_scroll_next = g_tick_ms;
