@@ -225,7 +225,10 @@ static uint32_t     g_edit_idle = 0;
 //                 Toggled by SPEED key.
 static bool         g_reverse = false;
 static bool         g_blank = false;
+static uint8_t      g_force_digit = 0xFF;   // 0xFF=off, 0-9=force all 8 digits
+static uint32_t     g_force_timeout = 0;    // auto-return timestamp
 static uint8_t      g_scroll_speed = 0;
+static bool g_disp_all8 = false;   // key-hold → force all-8 display
 
 // ── Display Buffer ────────────────────────────────────────
 // g_disp_buf[8]: 8-digit Seg7Font index buffer (0-46).
@@ -732,6 +735,16 @@ static void BuildDisplay(void) {
         return;
     }
 
+    if(g_force_digit <= 9) {
+        for(i = 0; i < 8; i++) g_disp_buf[i] = g_force_digit;
+        return;
+    }
+
+    if(g_disp_all8) {
+        for(i = 0; i < 8; i++) g_disp_buf[i] = 8;  // Seg7Font[8] = 0x7F = 全亮
+        return;
+    }
+
     if(g_state != STATE_NORMAL) {
         // Edit mode display
         DateTime* t = &g_edit;
@@ -1053,6 +1066,21 @@ static void ShowWeather(void) {
 }
 
 static void ProcessCommand(char* cmd) {
+    // Single-char A/a→all-1, B/b→all-2, C/c→all-3, D/d→all-4
+    {
+        char c = cmd[0];
+        if(c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if((c == 'A' || c == 'B' || c == 'C' || c == 'D') &&
+           (cmd[1] == '\r' || cmd[1] == '\n' || cmd[1] == '\0')) {
+            g_force_digit = (uint8_t)(c - 'A' + 1);
+            g_force_timeout = g_tick_ms + 3000;
+            g_blank = false;
+            g_disp_dirty = true;
+            UART_Tx("OK\r\n");
+            return;
+        }
+    }
+
     // *SET:MSG — handle before NormalizeCmd to preserve message text
     // Abbrev: *SET:MS, *SET:MSG
     {
@@ -1652,7 +1680,7 @@ static void BootAnimation(void) {
     // Each array entry is a Seg7Font[] index (0-9=digits, 10-35=A-Z, 36=blank)
     uint8_t id[]   = {5,0,9,1,0,0,5,4};
     uint8_t name[] = {33,18,10,23,29,10,24,36};  // X,I,A,N,T,A,O,_
-    uint8_t ver[]  = {31,1,36,0,36,36,36,36};    // V,1,_,0,_,_,_,_
+    uint8_t ver[]  = {31,1+37,6,36,36,36,36,36};    // V,1,_,0,_,_,_,_
     uint8_t all8[] = {8,8,8,8,8,8,8,8};
     uint8_t blank[] = {36,36,36,36,36,36,36,36};
 
@@ -1842,6 +1870,11 @@ int main(void) {
         if(curKey != lastKey) {
             uint8_t pressed = lastKey & ~curKey;  // 1→0 transition = press
 
+            // Any key press clears force-digit display
+            if(pressed && g_force_digit <= 9) {
+                g_force_digit = 0xFF; g_disp_dirty = true;
+            }
+
             if(pressed) {
                 keyPressTime = g_tick_ms;
                 longSent = false;
@@ -1898,6 +1931,29 @@ int main(void) {
             longKey = 0;
             longSent = false;
         }
+
+        // if((curKey & 0x02) == 0) {
+        //     g_disp_all8 = true;
+        //     g_disp_dirty = true;
+        // } else if(g_disp_all8) {
+        //     g_disp_all8 = false;
+        //     g_disp_dirty = true;
+        // }
+
+        // if(curKey != 0xFF && (curKey & 0x02) == 0) {
+        //     g_led_override = true;
+        //     g_led_override_val = 0xFF;
+        // }
+        // if((curKey == 0xFF || (curKey & 0x02) != 0) && g_led_override) {
+        //     g_led_override = false;
+        // }
+        // if(curKey != 0xFF && (curKey & 0x02) == 0) {
+        //     g_led_override = true;
+        //     g_led_override_val = 0xFF;
+        // }
+        // if((curKey == 0xFF || (curKey & 0x02) != 0) && g_led_override) {
+        //     g_led_override = false;
+        // }
 
         // Long press detection (1000ms hold)
         if(!longSent && longKey != 0 && (curKey & longKey) == 0) {
@@ -2112,6 +2168,12 @@ int main(void) {
             g_scroll_active = false;
             g_scroll_auto_clear = 0;
             g_scroll_wrap_count = 0;
+            g_disp_dirty = true;
+        }
+
+        // --- Force-digit auto-return ---
+        if(g_force_digit <= 9 && g_tick_ms >= g_force_timeout) {
+            g_force_digit = 0xFF;
             g_disp_dirty = true;
         }
 
